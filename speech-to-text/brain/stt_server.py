@@ -8,7 +8,9 @@ Endpoints:
                 response body: raw PCM, 16 kHz, 16-bit LE, mono
                 headers: X-Happy-Text (what you said), X-Happy-Reply (the answer), both URL-encoded,
                 X-Happy-Head (head moves, e.g. "left,right,center"; empty = none),
-                X-Happy-Set (settings to change and save on the robot, e.g. "volume=50"; empty = none)
+                X-Happy-Set (settings to change and save on the robot, e.g. "volume=50"; empty = none),
+                X-Happy-Show ("settings" = show the settings on the display instead of the face,
+                "signal" / "hide_signal" = show / hide the Wi-Fi signal bars)
                 request header X-Happy-Wake: 1 -> only answer if the text contains a wake word
                 (hands-free mode); otherwise the response is empty with X-Happy-Ignored: 1
                 request header X-Happy-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
@@ -34,6 +36,10 @@ Settings by voice: the robot keeps settings (volume, pause, ...) in its flash an
 X-Happy-Settings with every request. When asked to change one, Happy adds [SET: volume=50] (or
 [SET: reset]) to its answer; the server strips the tag, checks the names and clamps the values to
 the robot's ranges, and sends them back in X-Happy-Set. The robot applies and saves them.
+"Happy, show settings" skips the AI: the answer is "Here are my settings." with X-Happy-Show:
+settings, and the robot lists the setting names and values on its display.
+"Happy, show (wifi) signal" / "hide (wifi) signal" also skip the AI: X-Happy-Show: signal / hide_signal
+turns the robot's Wi-Fi signal bars on or off.
 
 Audio in (/talk and /stt):
   * Content-Type: application/octet-stream -> raw PCM, 16 kHz, 16-bit LE, mono (ESP32)
@@ -161,6 +167,12 @@ REMEMBER_TAG = re.compile(r"\[\s*REMEMBER\s*:\s*(.*?)\s*\]", re.I | re.S)
 HEAD_TAG = re.compile(r"\[\s*HEAD\s*:\s*(.*?)\s*\]", re.I | re.S)
 SET_TAG = re.compile(r"\[\s*SET\s*:\s*(.*?)\s*\]", re.I | re.S)
 UNCLOSED_TAG = re.compile(r"\[\s*(REMEMBER|HEAD|SET)\b.*$", re.I | re.S)   # cut off by max_tokens
+# "Happy, show settings" / "show me your settings": the robot shows them on its display (X-Happy-Show)
+SHOW_SETTINGS = re.compile(r"\b(show|display|list)\b.*\bsettings?\b", re.I)
+SHOW_SETTINGS_REPLY = "Here are my settings."
+# "Happy, show (wifi) signal" / "hide (wifi) signal": signal bars on the robot's display (X-Happy-Show)
+SIGNAL_CMD = re.compile(r"\b(show|display|hide)\b.*\bsignal\b", re.I)
+SIGNAL_REPLY = {"show": "Here is my Wi-Fi signal.", "hide": "Okay, signal hidden."}
 HEAD_MOVES = {"left": "left", "right": "right", "up": "up", "upward": "up", "upwards": "up",
               "down": "down", "downward": "down", "downwards": "down",
               "center": "center", "centre": "center", "middle": "center", "forward": "center",
@@ -597,6 +609,19 @@ class Handler(BaseHTTPRequestHandler):
             result["ignored"] = True
             print("  (ignored: no wake word)")
             return result
+        signal = SIGNAL_CMD.search(result["text"] or "")
+        if signal:
+            # a fixed command, no AI needed: the robot shows or hides its Wi-Fi signal bars
+            hide = signal.group(1).lower() == "hide"
+            reply = SIGNAL_REPLY["hide" if hide else "show"]
+            result.update(reply=reply, show="hide_signal" if hide else "signal")
+            print(f"  happy  : {reply}  (signal bars {'off' if hide else 'on'})")
+            return result
+        if result["text"] and SHOW_SETTINGS.search(result["text"]):
+            # a fixed command, no AI needed: the robot draws its settings instead of the face
+            result.update(reply=SHOW_SETTINGS_REPLY, show="settings")
+            print(f"  happy  : {SHOW_SETTINGS_REPLY}  (settings on the display)")
+            return result
         if result["text"] and not args.no_llm:
             result.update(ask_llm(result["text"], settings))
             print(f"  happy  : {result.get('reply') or result.get('llm_error')}")
@@ -651,6 +676,7 @@ class Handler(BaseHTTPRequestHandler):
                    {"X-Happy-Text": q(result.get("text")), "X-Happy-Reply": q(reply),
                     "X-Happy-Head": ",".join(result.get("head") or []),
                     "X-Happy-Set": ",".join(result.get("set") or []),
+                    "X-Happy-Show": result.get("show") or "",
                     "X-Happy-Ignored": "1" if result.get("ignored") else "0"})
 
     def _chat(self):

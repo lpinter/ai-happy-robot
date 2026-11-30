@@ -431,6 +431,18 @@ before it speaks. So "Is this quieter?" already plays at the new volume.
 - The defaults are the constants in the sketch (shown in brackets). Once a setting has been changed
   by voice, the saved value wins over the constant
 - Go back to the defaults: "Happy, reset your settings"
+- Show them on the display: "Happy, show settings" (or "show me your settings"). The face is
+  replaced by the list of setting names and values (orange = changed from the default) until Happy
+  knows you talked to it again (just before it answers); it stays up while Happy listens and
+  thinks, and when you talk without saying "Happy". This one skips the AI,
+  so it's instant
+- Wi-Fi signal: "Happy, show signal" (or "show wifi signal") puts 10 bars along the bottom of the
+  display, measured again every second: red = weak (below -75 dBm), yellow = ok, green = good
+  (-60 dBm and up). They stay over every face until "Happy, hide signal" (or "hide wifi signal").
+  This one skips the AI too. On Happy's own network (no router) all bars stay grey
+- Every change also shows on the bottom line of the display for 30 seconds (`NOTICE_MS`), e.g.
+  `volume 70 -> 50` (name in cyan, values in orange), or `settings reset`. Not while the settings
+  list is up, as that shows the new value itself
 - See them: the Serial Monitor prints them at start-up (`*` = changed by voice) and every change
   (`Setting: volume 70 -> 50 (saved)`). The server log shows `set    : volume=50`, and
   `curl.exe http://localhost:8000/settings` shows the values the robot last reported

@@ -36,6 +36,10 @@
 //
 // Settings by voice: "Happy, speak a bit quieter" changes the volume and saves it in the ESP32's
 // flash, so it's kept after a restart (see "settings you can change by voice" below).
+// "Happy, show settings" lists the setting names and values on the display instead of the face
+// (changed ones in orange), until Happy speaks again.
+// "Happy, show wifi signal" puts 10 signal bars along the bottom of the display (red = weak,
+// yellow = ok, green = good), updated every second, until "Happy, hide wifi signal".
 //
 // Board: ESP32S3 Dev Module, Flash 16MB, PSRAM "OPI PSRAM" (needed for the buffers).
 // Core:  esp32 by Espressif 3.x (uses ESP_I2S.h, same as mic_test and amp_test).
@@ -150,9 +154,39 @@ const int PIN_OLED_DC   = 2;
 const uint16_t EYES  = 0x07FF;   // cyan (RGB565)
 const uint16_t SMILE = 0xFD20;   // orange
 
-enum Face { FACE_SLEEP, FACE_IDLE, FACE_LISTEN, FACE_THINK, FACE_SPEAK, FACE_SAD };
+const uint16_t TEXT  = 0xFFFF;   // white
+
+// FACE_SETTINGS = "Happy, show settings": the setting names and values instead of the face,
+// until Happy knows you talked to it (the server's answer comes back, just before it speaks):
+// listening, thinking, errors and talk without "Happy" all keep the list up
+enum Face { FACE_SLEEP, FACE_IDLE, FACE_LISTEN, FACE_THINK, FACE_SPEAK, FACE_SAD, FACE_SETTINGS };
 volatile Face face = FACE_SLEEP; // set by the main loop, drawn by faceTask
 volatile float mouthOpen = 0;    // 0..1, how loud Happy is speaking right now
+volatile bool settingsShown = false;   // the settings list is up; faceTask shows it for every face but FACE_SPEAK
+
+// When a voice command changes a setting, the bottom line of the display shows e.g. "volume 70 -> 50"
+// for NOTICE_MS (over every face but the settings list, which shows the new value itself).
+const unsigned long NOTICE_MS = 30000;
+char noticeText[40] = "";              // written by applySettings (core 1), drawn by faceTask (core 0)
+int  noticeSplit = 0;                  // noticeText[0..noticeSplit) = the name (cyan), the rest = values
+volatile unsigned long noticeUntil = 0;
+volatile uint32_t noticeSeq = 0;       // +1 per change, so faceTask redraws
+portMUX_TYPE noticeMux = portMUX_INITIALIZER_UNLOCKED;
+
+// "Happy, show (wifi) signal": 10 bars along the bottom edge show the router's signal strength,
+// re-measured every second, over every face, until "Happy, hide (wifi) signal". Weak = red,
+// ok = yellow, good = green. Happy's own network (AP mode) has no router signal: all bars grey.
+const int SIGNAL_DBM_EMPTY = -90;      // this weak (or weaker) = 0 bars
+const int SIGNAL_DBM_FULL  = -40;      // this strong (or stronger) = 10 bars
+const int SIGNAL_DBM_OK    = -75;      // below this = weak (red), the same limit the Serial Monitor warns at
+const int SIGNAL_DBM_GOOD  = -60;      // from this up = good (green); in between = ok (yellow)
+const int SIGNAL_TOP       = 116;      // the bars use rows 116-127
+volatile bool signalShown = false;
+volatile int  signalDbm = 0;           // latest reading (0 = not connected to a router), set by faceTask
+extern volatile bool apMode;           // defined with the Wi-Fi code below
+
+// The face to go back to when Happy isn't busy: the settings list if it's up, else the normal face.
+Face restingFace() { return settingsShown ? FACE_SETTINGS : FACE_IDLE; }
 
 // ------------------------------------------------------------------ sound direction (2 mics)
 // Wiring: a second INMP441 next to the first one, on the same SCK (GPIO 42), WS (GPIO 41) and
@@ -354,9 +388,94 @@ void lips(int cy, int halfWidth, int open) {
   }
 }
 
+// Classic 5x7 font, ASCII 32-126. 5 columns per character, bit 0 = top row.
+const uint8_t FONT5x7[95][5] = {
+  {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
+  {0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x56,0x20,0x50},{0x00,0x08,0x07,0x03,0x00},
+  {0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},{0x2A,0x1C,0x7F,0x1C,0x2A},{0x08,0x08,0x3E,0x08,0x08},
+  {0x00,0x80,0x70,0x30,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x00,0x60,0x60,0x00},{0x20,0x10,0x08,0x04,0x02},
+  {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x72,0x49,0x49,0x49,0x46},{0x21,0x41,0x49,0x4D,0x33},
+  {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x31},{0x41,0x21,0x11,0x09,0x07},
+  {0x36,0x49,0x49,0x49,0x36},{0x46,0x49,0x49,0x29,0x1E},{0x00,0x00,0x14,0x00,0x00},{0x00,0x40,0x34,0x00,0x00},
+  {0x00,0x08,0x14,0x22,0x41},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x59,0x09,0x06},
+  {0x3E,0x41,0x5D,0x59,0x4E},{0x7C,0x12,0x11,0x12,0x7C},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
+  {0x7F,0x41,0x41,0x41,0x3E},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x41,0x51,0x73},
+  {0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},
+  {0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x1C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+  {0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x26,0x49,0x49,0x49,0x32},
+  {0x03,0x01,0x7F,0x01,0x03},{0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},
+  {0x63,0x14,0x08,0x14,0x63},{0x03,0x04,0x78,0x04,0x03},{0x61,0x59,0x49,0x4D,0x43},{0x00,0x7F,0x41,0x41,0x41},
+  {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x41,0x7F},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
+  {0x00,0x03,0x07,0x08,0x00},{0x20,0x54,0x54,0x78,0x40},{0x7F,0x28,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x28},
+  {0x38,0x44,0x44,0x28,0x7F},{0x38,0x54,0x54,0x54,0x18},{0x00,0x08,0x7E,0x09,0x02},{0x18,0xA4,0xA4,0x9C,0x78},
+  {0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x40,0x3D,0x00},{0x7F,0x10,0x28,0x44,0x00},
+  {0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x78,0x04,0x78},{0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
+  {0xFC,0x18,0x24,0x24,0x18},{0x18,0x24,0x24,0x18,0xFC},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x24},
+  {0x04,0x04,0x3F,0x44,0x24},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},{0x3C,0x40,0x30,0x40,0x3C},
+  {0x44,0x28,0x10,0x28,0x44},{0x4C,0x90,0x90,0x90,0x7C},{0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},
+  {0x00,0x00,0x77,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x02,0x01,0x02,0x04,0x02},
+};
+
+// Draws text with its top-left corner at (x, y). Each character is 6 x 8 pixels times `scale`.
+// Returns the x just after the text.
+int drawText(int x, int y, const char* s, uint16_t c, int scale = 1) {
+  for (; *s; s++, x += 6 * scale) {
+    char ch = *s < 32 || *s > 126 ? '?' : *s;
+    for (int col = 0; col < 5; col++) {
+      uint8_t bits = FONT5x7[ch - 32][col];
+      for (int row = 0; row < 8; row++)
+        if (bits & (1 << row))
+          for (int dy = 0; dy < scale; dy++)
+            for (int dx = 0; dx < scale; dx++) px(x + col * scale + dx, y + row * scale + dy, c);
+    }
+  }
+  return x;
+}
+
+void drawSettingsScreen();       // below SETTINGS[]
+
+// How many of the 10 bars a reading fills (0 = not connected).
+int signalBars(int dbm) {
+  if (dbm == 0) return 0;
+  return constrain((dbm - SIGNAL_DBM_EMPTY) * 10 / (SIGNAL_DBM_FULL - SIGNAL_DBM_EMPTY), 0, 10);
+}
+
+// 10 bars along the bottom edge, rising from left to right like a phone's signal icon. The filled
+// ones take the colour of the reading (red/yellow/green), the rest are dark grey.
+void drawSignal() {
+  int dbm = signalDbm;
+  int bars = signalBars(dbm);
+  uint16_t c = dbm < SIGNAL_DBM_OK ? 0xF800 : dbm < SIGNAL_DBM_GOOD ? 0xFFE0 : 0x07E0;   // red, yellow, green
+  const uint16_t OFF = 0x2104;                     // dark grey
+  for (int i = 0; i < 10; i++) {
+    int x0 = 5 + i * 12, h = 3 + i;                // 10 px wide, 2 px apart, 3-12 px high
+    for (int y = 127 - h + 1; y <= 127; y++)
+      for (int x = x0; x < x0 + 10; x++) px(x, y, i < bars ? c : OFF);
+  }
+}
+
+// The "volume 70 -> 50" line along the bottom edge (rows 119-126), centred. With the signal bars
+// up, it sits just above them instead.
+void drawNotice() {
+  char buf[sizeof(noticeText)];
+  int split;
+  portENTER_CRITICAL(&noticeMux);
+  memcpy(buf, noticeText, sizeof(buf));
+  split = noticeSplit;
+  portEXIT_CRITICAL(&noticeMux);
+  int len = strlen(buf);
+  int x = max(0, (128 - 6 * len) / 2);
+  char rest[sizeof(buf)];
+  strcpy(rest, buf + split);
+  buf[split] = 0;
+  int y = signalShown ? SIGNAL_TOP - 10 : 119;
+  x = drawText(x, y, buf, EYES);
+  drawText(x, y, rest, SMILE);
+}
+
 // mouth = 0..18 (how open while speaking), dots = 0..3 (thinking animation),
 // look = how many pixels the eyes are moved sideways (toward a sound)
-void drawFace(Face f, bool blink, int mouth, int dots, int look) {
+void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice) {
   memset(fb, 0, sizeof(fb));
   int eyeH = blink ? 2 : 18;
   switch (f) {
@@ -391,7 +510,12 @@ void drawFace(Face f, bool blink, int mouth, int dots, int look) {
       ellipse(88 + look, 56, 14, 10, EYES);
       mouthCurve(92, 20, -10);
       break;
+    case FACE_SETTINGS:                            // "Happy, show settings"
+      drawSettingsScreen();
+      break;
   }
+  if (notice && f != FACE_SETTINGS) drawNotice();
+  if (signalShown) drawSignal();
   oledShow();
 }
 
@@ -408,10 +532,19 @@ void faceTask(void*) {
 
   unsigned long nextBlink = millis() + random(2000, 4500);
   int lastKey = -1;
+  uint32_t lastSeq = 0;            // noticeSeq last drawn (0 = no notice on screen)
+  int lastSignal = -1000;          // signal reading last drawn (-1000 = bars not on screen)
+  unsigned long nextSignalAt = 0;  // when to measure the signal again
   float lookX = 0;                 // smoothed eye shift in pixels, so the eyes glide over
   while (true) {
     Face f = face;
+    if (settingsShown && f != FACE_SPEAK) f = FACE_SETTINGS;   // the list stays until Happy speaks
     unsigned long now = millis();
+    if (signalShown && (long)(now - nextSignalAt) >= 0) {      // re-measure once a second
+      signalDbm = (!apMode && WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
+      nextSignalAt = now + 1000;
+    }
+    if (!signalShown) nextSignalAt = now;                      // measure right away when shown again
     bool blink = false;
     if (f == FACE_IDLE || f == FACE_LISTEN || f == FACE_THINK) {
       if (now >= nextBlink + 140) nextBlink = now + random(2000, 4500);
@@ -435,10 +568,15 @@ void faceTask(void*) {
     lookX += (want - lookX) * 0.3f;
     int look = (int)lroundf(lookX);
 
+    bool notice = (long)(noticeUntil - now) > 0;
+    uint32_t seq = notice ? noticeSeq : 0;
+    int sig = signalShown ? signalDbm : -1000;
     int key = ((f * 2 + blink) * 64 + look + 32) * 1000 + mouth * 10 + dots;
-    if (key != lastKey) {
-      drawFace(f, blink, mouth, dots, look);
+    if (key != lastKey || seq != lastSeq || sig != lastSignal) {
+      drawFace(f, blink, mouth, dots, look, notice);
       lastKey = key;
+      lastSeq = seq;
+      lastSignal = sig;
     }
     vTaskDelay(pdMS_TO_TICKS(30));
   }
@@ -536,6 +674,38 @@ String settingsHeader() {
   return h;
 }
 
+// A value as the display shows it: "on"/"off", "70", "1.5", "0.33".
+void formatValue(char* out, size_t n, bool onOff, float v) {
+  if (onOff) snprintf(out, n, "%s", v > 0.5f ? "on" : "off");
+  else if (fabsf(v - lroundf(v)) < 0.005f) snprintf(out, n, "%ld", lroundf(v));
+  else {
+    snprintf(out, n, "%.2f", (double)v);
+    char* e = out + strlen(out) - 1;
+    while (*e == '0') *e-- = 0;                  // "1.50" -> "1.5"
+    if (*e == '.') *e = 0;
+  }
+}
+
+// Puts "<name> <old> -> <new>" (or just "<name>" for the whole text) on the bottom line for NOTICE_MS.
+// The display is 21 characters wide: the spaces around the arrow go first, then the end is cut.
+void showNotice(const char* name, const char* oldV, const char* newV) {
+  char text[sizeof(noticeText)];
+  int split = snprintf(text, sizeof(text), "%s", name);
+  for (char* p = text; *p; p++) if (*p == '_') *p = ' ';
+  if (oldV) {
+    const char* arrow = split + strlen(oldV) + strlen(newV) + 5 <= 21 ? " -> " : "->";
+    snprintf(text + split, sizeof(text) - split, " %s%s%s", oldV, arrow, newV);
+  }
+  text[21] = 0;
+  split = min(split, 21);
+  portENTER_CRITICAL(&noticeMux);
+  memcpy(noticeText, text, sizeof(text));
+  noticeSplit = split;
+  portEXIT_CRITICAL(&noticeMux);
+  noticeUntil = millis() + NOTICE_MS;
+  noticeSeq = noticeSeq + 1;
+}
+
 // Applies and saves "volume=50,pause=1.5" (or "reset") from the server. Values are clamped to
 // each setting's range; unknown names and non-numbers are skipped.
 void applySettings(const String& list) {
@@ -549,6 +719,7 @@ void applySettings(const String& list) {
       if (prefsOk) prefs.clear();
       for (const Setting& s : SETTINGS) *s.value = s.def;
       Serial.println("Settings: back to the defaults.");
+      showNotice("settings reset", nullptr, nullptr);
       continue;
     }
     int eq = item.indexOf('=');
@@ -568,6 +739,32 @@ void applySettings(const String& list) {
     *s->value = v;
     if (prefsOk) prefs.putFloat(s->name, v);
     Serial.printf("Setting: %s %g -> %g%s\n", s->name, (double)old, (double)v, prefsOk ? " (saved)" : " (not saved)");
+    char oldV[16], newV[16];
+    formatValue(oldV, sizeof(oldV), s->onOff, old);
+    formatValue(newV, sizeof(newV), s->onOff, v);
+    showNotice(s->name, oldV, newV);
+  }
+}
+
+// The "show settings" screen: a title, then one row per setting, the name on the left (cyan) and
+// the value on the right (white, or orange if it was changed from the default).
+void drawSettingsScreen() {
+  drawText(16, 2, "Settings", SMILE, 2);
+  const int count = sizeof(SETTINGS) / sizeof(SETTINGS[0]);
+  const int top = 22;
+  const int bottom = signalShown ? SIGNAL_TOP - 2 : 127;   // leave room for the signal bars
+  const int rowH = min(13, (bottom - top) / count);
+  char buf[24];
+  for (int i = 0; i < count; i++) {
+    const Setting& s = SETTINGS[i];
+    int y = top + i * rowH;
+    snprintf(buf, sizeof(buf), "%s", s.name);
+    for (char* p = buf; *p; p++) if (*p == '_') *p = ' ';      // "turn_to_voice" -> "turn to voice"
+    drawText(2, y, buf, EYES);
+    if (s.onOff) snprintf(buf, sizeof(buf), "%s", *s.value > 0.5f ? "on" : "off");
+    else         snprintf(buf, sizeof(buf), "%g", (double)*s.value);
+    bool changed = fabsf(*s.value - s.def) > 0.001f;
+    drawText(126 - 6 * (int)strlen(buf), y, buf, changed ? SMILE : TEXT);
   }
 }
 
@@ -813,6 +1010,7 @@ void connectWifi() {
   Serial.printf("Wi-Fi: connecting to %s", WIFI_SSID);
   static bool eventsHooked = false;
   if (!eventsHooked) { WiFi.onEvent(onApEvent); eventsHooked = true; }
+  WiFi.setHostname("Happy");  // name shown in the router's client list; must come before WiFi.mode()
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
@@ -1045,7 +1243,7 @@ size_t listenForSpeech() {
   else Serial.printf("Hit the %d s limit - sending.\n", maxSeconds);
   if (voiced * BLOCK_MS < MIN_SPEECH_MS) {
     Serial.println("Just a noise, ignored.");
-    face = FACE_IDLE;
+    face = restingFace();
     return 0;
   }
   // cut the trailing silence down to ~300 ms (less for Whisper to imagine words in)
@@ -1100,7 +1298,7 @@ bool talkToHappy(size_t samples, bool needName) {
     Serial.printf("No computer has joined \"%s\" yet - nobody to send this to.\n", AP_SSID);
     face = FACE_SAD;
     delay(1500);
-    face = FACE_IDLE;
+    face = restingFace();
     return false;
   }
   // remember where the voice came from now: thinking can take longer than GAZE_HOLD_MS
@@ -1124,8 +1322,8 @@ bool talkToHappy(size_t samples, bool needName) {
   for (size_t i = 0; i < noiseN; i++)    // oldest first
     body[i] = noiseClip[(noiseClipHead + NOISE_CLIP - noiseN + i) % NOISE_CLIP];
   http.addHeader("X-Happy-Noise", String(noiseN));   // samples of room noise before the speech
-  const char* keys[] = {"X-Happy-Text", "X-Happy-Reply", "X-Happy-Ignored", "X-Happy-Head", "X-Happy-Set"};
-  http.collectHeaders(keys, 5);
+  const char* keys[] = {"X-Happy-Text", "X-Happy-Reply", "X-Happy-Ignored", "X-Happy-Head", "X-Happy-Set", "X-Happy-Show"};
+  http.collectHeaders(keys, 6);
 
   int code = http.POST((uint8_t*)body, (noiseN + samples) * sizeof(int16_t));
   if (code != 200) {
@@ -1135,7 +1333,7 @@ bool talkToHappy(size_t samples, bool needName) {
     http.end();
     face = FACE_SAD;
     delay(1500);                 // show the sad face for a moment
-    face = FACE_IDLE;
+    face = restingFace();
     return false;
   }
   Serial.printf("You:   %s\n", urlDecode(http.header("X-Happy-Text")).c_str());
@@ -1143,18 +1341,35 @@ bool talkToHappy(size_t samples, bool needName) {
     Serial.println("(not talking to Happy - say \"Happy\" to wake it)");
     http.end();
     facePan = oldPan;            // it wasn't for Happy: turn back to whoever it was facing
-    face = FACE_IDLE;
+    face = restingFace();
     return false;
   }
+  // Happy heard words meant for it: hide the settings list now, before the answer downloads and plays
+  if (http.header("X-Happy-Text").length()) settingsShown = false;
   Serial.printf("Happy: %s\n", urlDecode(http.header("X-Happy-Reply")).c_str());
   String head = http.header("X-Happy-Head");
   if (head.length()) Serial.printf("Head:  %s\n", head.c_str());
   String set = http.header("X-Happy-Set");
   if (set.length()) applySettings(set);   // before playing, so "is this quieter?" already is
+  // "Happy, show settings": after the answer, the display lists the settings instead of the face
+  String show = http.header("X-Happy-Show");
+  bool showSettings = show == "settings";
+  // "Happy, show / hide (wifi) signal": the bars go up (or away) right now, and stay that way
+  // through any other answers until the opposite command
+  if (show == "signal" || show == "hide_signal") {
+    signalShown = show == "signal";
+    Serial.println(signalShown ? "Signal bars: on" : "Signal bars: off");
+  }
 
   // download the whole answer first, then play it (no gaps if Wi-Fi stutters)
   int len = http.getSize();
-  if (len <= 0) { Serial.println("(nothing to say)"); http.end(); face = FACE_IDLE; return false; }
+  if (len <= 0) {                // nothing heard: the list (if shown) stays
+    Serial.println("(nothing to say)");
+    http.end();
+    if (showSettings) settingsShown = true;
+    face = restingFace();
+    return showSettings;
+  }
   size_t want = min((size_t)len, MAX_REPLY_BYTES) & ~(size_t)1;
   WiFiClient* stream = http.getStreamPtr();
   size_t got = 0;
@@ -1169,7 +1384,8 @@ bool talkToHappy(size_t samples, bool needName) {
   if (USE_SERVOS && ANIMATE_NECK && head.length()) queueHeadMoves(head);   // turn while speaking
   face = FACE_SPEAK;
   playReply(got);
-  face = FACE_IDLE;
+  settingsShown = showSettings;  // any other answer brings the face back
+  face = restingFace();
   return true;
 }
 
@@ -1199,6 +1415,7 @@ void setup() {
   }
 
   connectWifi();
+
   if (USE_SERVOS) Serial.println("Ready. Say \"Happy, ...\" (BOOT push-to-talk is off: servo 3 uses GPIO 0).");
   else if (HANDS_FREE) Serial.println("Ready. Say \"Happy, ...\" (or hold BOOT, talk, release).");
   else            Serial.println("Ready. Hold BOOT, talk, release.");
@@ -1212,7 +1429,7 @@ void loop() {
     Serial.println("Listening...");
     n = recordWhileHeld();
     while (talkPressed()) delay(10);   // wait for release
-    if (n < SAMPLE_RATE / 4) { Serial.println("Too short, ignored."); face = FACE_IDLE; return; }
+    if (n < SAMPLE_RATE / 4) { Serial.println("Too short, ignored."); face = restingFace(); return; }
   } else if (HANDS_FREE) {
     n = listenForSpeech();
     if (n == 0) return;
