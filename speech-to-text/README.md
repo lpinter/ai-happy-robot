@@ -80,14 +80,18 @@ PyTorch is the engine that runs Whisper and Kokoro. Install it **before** the ot
 pip installs a CPU-only version.
 
 ```powershell
-.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu126
+.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu130
 ```
+
+Use the `cu130` build: RTX 50-series cards (compute capability 12.0 / sm_120) need it, and the
+older `cu126` build fails with `CUDA error: no kernel image is available for execution on the
+device`. It needs a recent Nvidia driver (CUDA 13 capable).
 
 **Test:**
 ```powershell
 .venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
-Expected: something like `2.x.x+cu126 True`.
+Expected: something like `2.x.x+cu130 True`.
 If it ends with `False`, PyTorch can't see the graphics card. Update the Nvidia driver and try
 again. Everything still works on the CPU, just slower.
 
@@ -148,7 +152,7 @@ cd D:\_Laci\_Current\Projects\Git\AI\ai-happy-robot\speech-to-text\brain
 The **first start downloads the models** (Whisper ~460 MB, Kokoro ~330 MB, plus a small language
 pack), which takes a few minutes. Later starts take about 20 seconds. It's ready when it prints:
 ```
-Listening on http://0.0.0.0:8000  (POST /talk /stt /chat /say, GET /health)
+Listening on http://0.0.0.0:8000  (POST /talk /stt /chat /say, GET /health /memory /settings)
 ```
 
 Leave this window open: it shows everything Happy hears and says.
@@ -162,6 +166,7 @@ Useful options (add them after `stt_server.py`):
 | `--language` | `en` | Language you speak to Happy, or `auto` |
 | `--port` | `8000` | Port the ESP32 connects to |
 | `--no-tts` | off | Skip loading Happy's voice. Starts faster, but the robot gets no spoken answer |
+| `--no-settings` | off | Don't let Happy change the robot's settings by voice (see Step 9) |
 
 The voice options (`--voice`, `--speed`) are in the [text-to-speech guide](../text-to-speech/README.md).
 
@@ -399,6 +404,40 @@ server removes it before speaking, saves the fact, and prints `memory : ...` in 
 - Fix or forget something: edit or delete the line in `memory.md`. Changes apply on the next answer, no restart needed
 - Teach on purpose: "Happy, remember that Jane is our friend"
 - Turn it off: `py stt_server.py --memory ""`
+
+### Settings you can change by voice
+
+Some settings can be changed just by asking: "Happy, speak a bit quieter", "Happy, wait longer
+before you answer", "Happy, stop turning toward me". Happy saves the new value in the ESP32's own
+flash memory (NVS), so it keeps it after a restart, a power cut, or uploading a new sketch.
+
+With every recording the robot sends its current settings and their ranges to the PC, so Happy
+knows what "a bit louder" means and can answer "Happy, how loud are you set?". When it changes a
+setting, it adds a hidden `[SET: volume=50]` note to its answer. The server removes the note,
+checks the value against the robot's range, and sends it to the robot, which applies and saves it
+before it speaks. So "Is this quieter?" already plays at the new volume.
+
+| Setting | Default | Range | What it changes |
+|---------|---------|-------|-----------------|
+| `volume` | `70` | 0–100 | How loud Happy speaks, in % (`VOLUME`) |
+| `pause` | `3` | 0.3–5 | Seconds of quiet that end a recording (`SILENCE_MS`) |
+| `follow_up` | `8` | 0–30 | Seconds after an answer when you can reply without saying "Happy" (`FOLLOW_UP_MS`) |
+| `wake_level` | `300` | 250–3000 | How loud a sound must be to start a recording (`MIN_LEVEL`). Higher = less sensitive |
+| `nod` | `8` | 0–20 | How strongly Happy nods while speaking (`SPEAK_NOD`) |
+| `sway` | `1` | 0–3 | How much the head sways while speaking (`SPEAK_SWAY`) |
+| `head_speed` | `60` | 10–120 | The fastest head move, in degrees per second (`MAX_SPEED`) |
+| `turn_to_voice` | `1` | 0/1 | Turn the head toward whoever talks (`TURN_TO_SOUND`) |
+
+- The defaults are the constants in the sketch (shown in brackets). Once a setting has been changed
+  by voice, the saved value wins over the constant
+- Go back to the defaults: "Happy, reset your settings"
+- See them: the Serial Monitor prints them at start-up (`*` = changed by voice) and every change
+  (`Setting: volume 70 -> 50 (saved)`). The server log shows `set    : volume=50`, and
+  `curl.exe http://localhost:8000/settings` shows the values the robot last reported
+- Turn it off: `py stt_server.py --no-settings`
+- The saved values are only erased if **Tools → Erase All Flash Before Sketch Upload** is on
+- Add your own setting: a variable and a row in `SETTINGS[]` in the sketch, plus a one-line
+  description in `SETTING_HELP` in `stt_server.py`
 
 ## Step 10: Start everything automatically at logon
 

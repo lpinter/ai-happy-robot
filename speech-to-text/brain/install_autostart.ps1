@@ -6,6 +6,8 @@
 #   Start now:  Start-ScheduledTask -TaskName "Happy Brain"
 #   Stop:       Stop-ScheduledTask  -TaskName "Happy Brain"
 #   Log:        brain\logs\stt_server.log
+#   History:    Task Scheduler > Task Scheduler Library > Happy Brain > History tab
+#               (this script turns task history on, which asks for admin once)
 
 param([switch]$Uninstall)
 
@@ -38,6 +40,30 @@ $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -Ru
 
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
     -Settings $settings -Principal $principal -Force | Out-Null
+
+# Turn on Task Scheduler history (off by default) so Task Scheduler's History tab shows
+# each start, crash and restart. It's a machine-wide log setting, so it needs admin:
+# if this window isn't elevated, Windows shows a UAC prompt for just this step.
+$historyLog = "Microsoft-Windows-TaskScheduler/Operational"
+if ((Get-WinEvent -ListLog $historyLog).IsEnabled) {
+    "Task Scheduler history is already enabled."
+} else {
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+               ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    try {
+        if ($isAdmin) {
+            wevtutil set-log $historyLog /enabled:true
+        } else {
+            Start-Process wevtutil -ArgumentList "set-log", $historyLog, "/enabled:true" `
+                -Verb RunAs -Wait -WindowStyle Hidden
+        }
+    } catch {}   # UAC prompt declined
+    if ((Get-WinEvent -ListLog $historyLog).IsEnabled) {
+        "Enabled Task Scheduler history."
+    } else {
+        "Could not enable Task Scheduler history (needs admin) - the task works anyway."
+    }
+}
 
 "Installed scheduled task '$taskName'. It starts 30 s after you log on."
 "Start it now with:  Start-ScheduledTask -TaskName '$taskName'"

@@ -1,6 +1,7 @@
 # Starts Happy's brain on the PC:
 #   1. LM Studio's API server (port 1234)
 #   2. stt_server.py         (port 8000)  - Whisper + Gemma
+#   3. a serial monitor window on the robot's port (arduino-cli monitor)
 #
 # Run by hand:   powershell -ExecutionPolicy Bypass -File start_happy.ps1
 # Or at logon:   see install_autostart.ps1
@@ -9,7 +10,10 @@
 param(
     [string]$WhisperModel = "small",
     [string]$Language     = "en",
-    [int]   $Port         = 8000
+    [int]   $Port         = 8000,
+    [string]$SerialPort   = "COM3",   # robot's USB port (same as PORT in the Makefile)
+    [int]   $Baud         = 115200,
+    [switch]$NoMonitor                # don't open the serial monitor window
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,6 +52,26 @@ if (Test-Path $lms) {
 if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
     Say "Port $Port is already in use - stt_server.py is probably running already. Exiting."
     exit 0
+}
+
+# --- serial monitor ------------------------------------------------------------
+# Opens in its own (visible) console window, even though this script runs hidden.
+# Skipped if a monitor is already open, the robot isn't plugged in, or arduino-cli is missing.
+if (-not $NoMonitor) {
+    $running = Get-CimInstance Win32_Process | Where-Object {
+        $_.Name -eq 'serial-monitor.exe' -or
+        ($_.Name -eq 'arduino-cli.exe' -and $_.CommandLine -match '\smonitor(\s|$)')
+    }
+    if ($running) {
+        Say "Serial monitor already open - not starting another"
+    } elseif (-not (Get-Command arduino-cli -ErrorAction SilentlyContinue)) {
+        Say "arduino-cli not found - no serial monitor"
+    } elseif ([System.IO.Ports.SerialPort]::GetPortNames() -notcontains $SerialPort) {
+        Say "$SerialPort not present (robot unplugged?) - no serial monitor"
+    } else {
+        Say "Opening serial monitor on $SerialPort at $Baud baud"
+        Start-Process arduino-cli -ArgumentList 'monitor', '--port', $SerialPort, '--config', "baudrate=$Baud"
+    }
 }
 
 Say "Starting stt_server.py on port $Port (Whisper '$WhisperModel', language '$Language')"

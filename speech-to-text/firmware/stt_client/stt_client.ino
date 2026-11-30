@@ -34,6 +34,9 @@
 // In a noisy room the two mics also tell who is talking: only sound from the direction of the
 // person who said "Happy" keeps the recording going, so other people talking don't (FOLLOW_SPEAKER_*).
 //
+// Settings by voice: "Happy, speak a bit quieter" changes the volume and saves it in the ESP32's
+// flash, so it's kept after a restart (see "settings you can change by voice" below).
+//
 // Board: ESP32S3 Dev Module, Flash 16MB, PSRAM "OPI PSRAM" (needed for the buffers).
 // Core:  esp32 by Espressif 3.x (uses ESP_I2S.h, same as mic_test and amp_test).
 
@@ -42,6 +45,7 @@
 #include <ESP_I2S.h>
 #include <SPI.h>
 #include <esp_system.h>
+#include <Preferences.h>
 #include <algorithm>
 
 // Wi-Fi name/password and server URL live in secrets.h (gitignored).
@@ -79,12 +83,13 @@ const int GAIN_SHIFT  = 14;      // 32-bit sample >> 16 = plain 16-bit; >> 14 ad
 const int PIN_AMP_BCLK = 40;
 const int PIN_AMP_LRC  = 39;
 const int PIN_AMP_DIN  = 38;
-const int VOLUME       = 70;     // 0-100 %. Lower it if the speaker distorts or the board resets.
+const int VOLUME       = 70;     // 0-100 %. Lower it if the speaker distorts or the board resets. All the constants
+                                 // in SETTINGS[] (below) are only defaults: the saved settings win
 const int MAX_REPLY_SECONDS = 30;
 
 // Hands-free listening. Set SHOW_LEVELS = true to see the mic level and pick MIN_LEVEL.
 const bool  HANDS_FREE    = true;   // false = BOOT button only, like before
-const bool  SHOW_LEVELS   = true;  // print the mic level twice a second (for tuning)
+const bool  SHOW_LEVELS   = false;  // print the mic level twice a second (for tuning)
 const int   MIN_LEVEL     = 300;    // never start recording below this loudness...
 const float NOISE_FACTOR  = 3.0f;   // ...or below 3x the room's base noise
 const int   NOISE_WINDOW_MS = 3000; // the base noise is measured over the last 3 s of waiting...
@@ -100,7 +105,7 @@ const float NOISY_END_MAX     = 0.5f;     // ...but never above half your own sp
 const int   NOISY_VOICE_RESET_MS = 150;   // noisy room: a sound must last this long to break a silence
 const int   NOISE_CLIP_MS = 500;    // this much pure room noise goes to the PC with each recording (0 = off)
 const int   START_MS      = 80;     // this much loud sound in a row starts a recording
-const int   SILENCE_MS    = 1500;    // this much quiet ends the recording, and it's sent to the PC right away
+const int   SILENCE_MS    = 3000;    // this much quiet ends the recording, and it's sent to the PC right away
 const float SILENCE_DROP  = 0;      // > 0: quiet also = below this share of your speaking loudness
                                     // (e.g. 0.1, only for rooms that get louder while you speak)
 const int   VOICE_RESET_MS = 50;    // a sound must last this long to break a silence (clicks don't count)
@@ -191,7 +196,7 @@ unsigned long dirAt = 0;               // when it was measured
 // count as silence, so the recording ends when YOU stop. Needs the second mic (LOOK_AT_SOUND).
 const bool  FOLLOW_SPEAKER_NOISY = true;   // in noisy rooms (base noise >= QUIET_ROOM_NOISE)
 const bool  FOLLOW_SPEAKER_QUIET = false;  // in quiet rooms too (usually not needed there)
-const float SPEAKER_TOLERANCE_DEG = 30;    // sound within this angle of the speaker = the speaker
+const float SPEAKER_TOLERANCE_DEG = 180;    // sound within this angle of the speaker = the speaker
 const bool  UNSURE_IS_SPEAKER = false;     // a sound with no clear direction (far-away chatter,
                                            // echoes) counts as: true = the speaker, false = others
 
@@ -478,6 +483,94 @@ const float MAX_SPEED    = 60.0f;    // degrees per second, never faster (gentle
 const float HEAD_TURN = 25.0f;       // degrees for "left" / "right"           (stays within NECK_RANGE[0])
 const float HEAD_LIFT = 18.0f;       // degrees for "up" / "down"              (stays within NECK_RANGE[1]; "up" also capped by SERVO_MAX[1])
 const float HEAD_TILT = 14.0f;       // degrees for "tilt left" / "tilt right" (stays within NECK_RANGE[2])
+
+// ------------------------------------------------------------------ settings you can change by voice
+// "Happy, speak a bit quieter", "Happy, wait longer before you answer", "Happy, stop turning toward
+// me": the AI adds [SET: volume=50] to its answer, the server sends it in the X-Happy-Set header, and
+// Happy saves the new value in its flash (NVS, via the Preferences library). Saved values are kept
+// after a restart and after uploading a new sketch (unless "Erase All Flash Before Sketch Upload" is
+// on). "Happy, reset your settings" goes back to the defaults: the constants VOLUME, SILENCE_MS, ...
+// Every request tells the server the current values and their ranges (X-Happy-Settings), so the AI
+// knows what "a bit louder" means. The server's log and the Serial Monitor show every change.
+// To add a setting: a volatile float here, a row in SETTINGS[], and a line in SETTING_HELP in
+// stt_server.py (that's what tells the AI what the setting does).
+volatile float volumeNow, pauseNow, followUpNow, wakeLevelNow, nodNow, swayNow, headSpeedNow, turnToVoiceNow;
+struct Setting { const char* name; volatile float* value; float def, lo, hi; bool onOff; };
+const Setting SETTINGS[] = {   // names: at most 15 characters (NVS keys)
+  {"volume",        &volumeNow,      VOLUME,                 0,                  100,  false},  // %
+  {"pause",         &pauseNow,       SILENCE_MS / 1000.0f,   0.3f,               5,    false},  // s of quiet that end a recording
+  {"follow_up",     &followUpNow,    FOLLOW_UP_MS / 1000.0f, 0,                  30,   false},  // s to reply without the name
+  {"wake_level",    &wakeLevelNow,   MIN_LEVEL,              END_MIN_LEVEL + 50, 3000, false},  // loudness that starts a recording
+  {"nod",           &nodNow,         SPEAK_NOD,              0,                  20,   false},  // nodding while speaking
+  {"sway",          &swayNow,        SPEAK_SWAY,             0,                  3,    false},  // swaying while speaking
+  {"head_speed",    &headSpeedNow,   MAX_SPEED,              10,                 120,  false},  // degrees per second
+  {"turn_to_voice", &turnToVoiceNow, TURN_TO_SOUND,          0,                  1,    true},   // 1 = on, 0 = off
+};
+Preferences prefs;
+bool prefsOk = false;            // false = no flash storage: changes work until the next restart
+
+// Loads the saved settings (or the defaults) at start-up and prints them.
+void loadSettings() {
+  prefsOk = prefs.begin("happy", false);
+  if (!prefsOk) Serial.println("Settings: flash storage not available - using the defaults, changes won't be kept.");
+  String list;
+  char buf[48];
+  for (const Setting& s : SETTINGS) {
+    bool saved = prefsOk && prefs.isKey(s.name);
+    *s.value = saved ? constrain(prefs.getFloat(s.name, s.def), s.lo, s.hi) : s.def;
+    snprintf(buf, sizeof(buf), "  %s %g%s", s.name, (double)*s.value, saved ? "*" : "");
+    list += buf;
+  }
+  Serial.printf("Settings (* = changed by voice):%s\n", list.c_str());
+}
+
+// "volume=70/0-100,pause=3/0.3-5,...": the current values and ranges, for the server.
+String settingsHeader() {
+  String h;
+  char buf[64];
+  for (const Setting& s : SETTINGS) {
+    snprintf(buf, sizeof(buf), "%s%s=%g/%g-%g", h.length() ? "," : "", s.name,
+             (double)*s.value, (double)s.lo, (double)s.hi);
+    h += buf;
+  }
+  return h;
+}
+
+// Applies and saves "volume=50,pause=1.5" (or "reset") from the server. Values are clamped to
+// each setting's range; unknown names and non-numbers are skipped.
+void applySettings(const String& list) {
+  for (int start = 0; start < (int)list.length();) {
+    int comma = list.indexOf(',', start);
+    if (comma < 0) comma = list.length();
+    String item = list.substring(start, comma);
+    item.trim();
+    start = comma + 1;
+    if (item == "reset") {
+      if (prefsOk) prefs.clear();
+      for (const Setting& s : SETTINGS) *s.value = s.def;
+      Serial.println("Settings: back to the defaults.");
+      continue;
+    }
+    int eq = item.indexOf('=');
+    if (eq < 0) continue;
+    String name = item.substring(0, eq), val = item.substring(eq + 1);
+    name.trim();
+    val.trim();
+    const Setting* s = nullptr;
+    for (const Setting& c : SETTINGS) if (name == c.name) s = &c;
+    if (!s || !val.length() || !(isdigit(val[0]) || val[0] == '.' || val[0] == '-')) {
+      Serial.printf("Settings: \"%s\" ignored (unknown setting or not a number)\n", item.c_str());
+      continue;
+    }
+    float v = constrain(val.toFloat(), s->lo, s->hi);
+    if (s->onOff) v = v >= 0.5f ? 1 : 0;
+    float old = *s->value;
+    *s->value = v;
+    if (prefsOk) prefs.putFloat(s->name, v);
+    Serial.printf("Setting: %s %g -> %g%s\n", s->name, (double)old, (double)v, prefsOk ? " (saved)" : " (not saved)");
+  }
+}
+
 struct HeadStep { float pan, nod, roll; uint16_t ms; float k; };   // where to look, for how long, how quickly
 const int MAX_HEAD_STEPS = 32;
 HeadStep headSteps[MAX_HEAD_STEPS];  // filled by the main loop, taken by neckTask
@@ -588,13 +681,13 @@ void neckTask(void*) {
   int cmdN = 0, cmdI = 0;
   unsigned long cmdEnd = 0;
   bool powered = false;                    // servosToMiddle() left the pulses off
-  const float maxStep = MAX_SPEED * 0.02f;
   TickType_t wake = xTaskGetTickCount();
 
   while (true) {
     Face f = face;
     unsigned long now = millis();
     float t = now / 1000.0f;
+    const float maxStep = headSpeedNow * 0.02f;   // a setting: it can change any time
 
     // asked to move the head: these moves take over the servos until they're done
     if (headNew) {
@@ -641,9 +734,9 @@ void neckTask(void*) {
     float speech[3] = {0, 0, 0};
     float sway = 0;
     if (speaking) {
-      speech[1] = SPEAK_NOD * (talk - talkSlow);
+      speech[1] = nodNow * (talk - talkSlow);
       speech[0] = 3.0f * sinf(t * 0.9f);
-      sway = 0.8f * SPEAK_SWAY;
+      sway = 0.8f * swayNow;
     }
     // otherwise: done talking, glide back to the resting place
 
@@ -812,7 +905,7 @@ size_t recordWhileHeld() {
   const size_t limit = (size_t)SAMPLE_RATE * maxSecondsNow();
   while (talkPressed() && n < limit) {
     size_t got = readBlock(block, level);
-    trackSound(block, got, level > MIN_LEVEL);
+    trackSound(block, got, level > wakeLevelNow);
     for (size_t i = 0; i < got && n < limit; i++) pcm[n++] = block[i];
   }
   return n;
@@ -822,10 +915,10 @@ size_t recordWhileHeld() {
 // Returns the number of samples, or 0 if it was only a short noise or the BOOT button was pressed.
 size_t listenForSpeech() {
   const int startBlocks = START_MS / BLOCK_MS;
-  const int silenceBlocks = SILENCE_MS / BLOCK_MS;
+  const int silenceBlocks = (int)(pauseNow * 1000) / BLOCK_MS;
   size_t head = 0, filled = 0;   // preroll ring buffer
   int loud = 0;
-  float level, threshold = MIN_LEVEL;
+  float level, threshold = wakeLevelNow;
   unsigned long lastShow = 0;
 
   // 1. wait for a few loud blocks in a row, measuring the room's base noise all the while
@@ -839,7 +932,7 @@ size_t listenForSpeech() {
     }
     learnNoise(level);
     keepNoise(block, got, level);
-    threshold = max((float)MIN_LEVEL, noise * NOISE_FACTOR);
+    threshold = max((float)wakeLevelNow, noise * NOISE_FACTOR);
     trackSound(block, got, level > threshold);   // any loud sound turns the eyes, not only "Happy"
     if (SHOW_LEVELS && millis() - lastShow > 500) {
       Serial.printf("level %5.0f   noise %5.0f   loud moments %5.0f   threshold %5.0f\n",
@@ -979,11 +1072,12 @@ void playReply(size_t bytes) {
   int16_t frame[2 * 256];        // stereo out: same sample to left and right
   const int16_t* in = (const int16_t*)reply;
   size_t samples = bytes / 2;
+  const int volume = (int)volumeNow;
   for (size_t done = 0; done < samples;) {
     size_t n = min((size_t)256, samples - done);
     int peak = 0;
     for (size_t i = 0; i < n; i++) {
-      int16_t s = (int32_t)in[done + i] * VOLUME / 100;
+      int16_t s = (int32_t)in[done + i] * volume / 100;
       frame[2 * i] = frame[2 * i + 1] = s;
       peak = max(peak, abs((int)in[done + i]));
     }
@@ -1013,7 +1107,7 @@ bool talkToHappy(size_t samples, bool needName) {
   // and start turning toward it right away, while Happy thinks (neckTask glides there)
   bool heardSide = LOOK_AT_SOUND && (long)(gazeUntil - millis()) > 0;
   float oldPan = facePan;          // to turn back if Happy doesn't answer after all
-  if (USE_SERVOS && ANIMATE_NECK && TURN_TO_SOUND && heardSide) {
+  if (USE_SERVOS && ANIMATE_NECK && turnToVoiceNow > 0.5f && heardSide) {
     facePan = constrain(gazeAngle, -NECK_RANGE[0], NECK_RANGE[0]);
     Serial.printf("Turning to the voice: %+.0f deg\n", facePan);
   }
@@ -1023,18 +1117,21 @@ bool talkToHappy(size_t samples, bool needName) {
   http.begin(serverUrl());
   http.addHeader("Content-Type", "application/octet-stream");
   http.addHeader("X-Happy-Wake", needName ? "1" : "0");
+  http.addHeader("X-Happy-Settings", settingsHeader());   // so the AI knows the current settings
   // the room noise goes just in front of the recording (pcm has room for it there)
   size_t noiseN = noiseClipFilled;
   int16_t* body = pcm - noiseN;
   for (size_t i = 0; i < noiseN; i++)    // oldest first
     body[i] = noiseClip[(noiseClipHead + NOISE_CLIP - noiseN + i) % NOISE_CLIP];
   http.addHeader("X-Happy-Noise", String(noiseN));   // samples of room noise before the speech
-  const char* keys[] = {"X-Happy-Text", "X-Happy-Reply", "X-Happy-Ignored", "X-Happy-Head"};
-  http.collectHeaders(keys, 4);
+  const char* keys[] = {"X-Happy-Text", "X-Happy-Reply", "X-Happy-Ignored", "X-Happy-Head", "X-Happy-Set"};
+  http.collectHeaders(keys, 5);
 
   int code = http.POST((uint8_t*)body, (noiseN + samples) * sizeof(int16_t));
   if (code != 200) {
     Serial.printf("HTTP error %d: %s\n", code, http.errorToString(code).c_str());
+    // -1/-3 (can't connect / upload cut off) with a weak signal = Wi-Fi range, not the server
+    if (!apMode) Serial.printf("Wi-Fi signal: %d dBm (below -75 is weak)\n", WiFi.RSSI());
     http.end();
     face = FACE_SAD;
     delay(1500);                 // show the sad face for a moment
@@ -1052,6 +1149,8 @@ bool talkToHappy(size_t samples, bool needName) {
   Serial.printf("Happy: %s\n", urlDecode(http.header("X-Happy-Reply")).c_str());
   String head = http.header("X-Happy-Head");
   if (head.length()) Serial.printf("Head:  %s\n", head.c_str());
+  String set = http.header("X-Happy-Set");
+  if (set.length()) applySettings(set);   // before playing, so "is this quieter?" already is
 
   // download the whole answer first, then play it (no gaps if Wi-Fi stutters)
   int len = http.getSize();
@@ -1079,6 +1178,7 @@ void setup() {
   delay(500);
   esp_reset_reason_t why = esp_reset_reason();
   if (why == ESP_RST_BROWNOUT) Serial.println("Started after a BROWN-OUT: the servos or the speaker pulled the power down!");
+  loadSettings();                // before the tasks start: they use the settings
   if (USE_SERVOS) servosToMiddle();
   else            pinMode(PIN_TALK, INPUT_PULLUP);
   if (USE_SERVOS && ANIMATE_NECK) xTaskCreatePinnedToCore(neckTask, "neck", 4096, nullptr, 2, nullptr, 0);
@@ -1116,7 +1216,7 @@ void loop() {
   } else if (HANDS_FREE) {
     n = listenForSpeech();
     if (n == 0) return;
-    bool followUp = lastAnswerAt != 0 && speechStartAt - lastAnswerAt < (unsigned long)FOLLOW_UP_MS;
+    bool followUp = lastAnswerAt != 0 && speechStartAt - lastAnswerAt < (unsigned long)(followUpNow * 1000);
     needName = !followUp;
   } else {
     delay(10);

@@ -7,15 +7,19 @@ Endpoints:
   POST /talk  audio in -> Happy's spoken answer out (what the ESP32 uses)
                 response body: raw PCM, 16 kHz, 16-bit LE, mono
                 headers: X-Happy-Text (what you said), X-Happy-Reply (the answer), both URL-encoded,
-                X-Happy-Head (head moves, e.g. "left,right,center"; empty = none)
+                X-Happy-Head (head moves, e.g. "left,right,center"; empty = none),
+                X-Happy-Set (settings to change and save on the robot, e.g. "volume=50"; empty = none)
                 request header X-Happy-Wake: 1 -> only answer if the text contains a wake word
                 (hands-free mode); otherwise the response is empty with X-Happy-Ignored: 1
+                request header X-Happy-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
+                current settings and their ranges
   POST /stt   audio in -> JSON {"text": ..., "reply": ...}  (no speech, handy for debugging)
   POST /chat  {"text": "..."} -> JSON reply                  (tests LM Studio without a mic)
   POST /say   {"text": "..."} -> WAV file                    (tests the voice; add "chat": true to
                                                               have Happy answer the text first)
   GET  /health
   GET  /memory                                               (what Happy remembers long-term)
+  GET  /settings                                             (the robot's settings, as last reported)
 
 Long-term memory: when Happy learns something worth keeping it adds [REMEMBER: ...] to its answer;
 the server strips the tag, appends the fact to memory.md, and puts memory.md into the system prompt
@@ -25,6 +29,11 @@ Head moves: when asked to turn its head, Happy adds [HEAD: left, right, center] 
 server strips the tag and sends the moves to the ESP32 in X-Happy-Head, which moves servo 1
 (left/right), servo 2 (up/down) and servo 3 (tilt) while Happy speaks.
 Moves: left, right, up, down, tilt left, tilt right, center, shake, nod (directions are Happy's own).
+
+Settings by voice: the robot keeps settings (volume, pause, ...) in its flash and reports them in
+X-Happy-Settings with every request. When asked to change one, Happy adds [SET: volume=50] (or
+[SET: reset]) to its answer; the server strips the tag, checks the names and clamps the values to
+the robot's ranges, and sends them back in X-Happy-Set. The robot applies and saves them.
 
 Audio in (/talk and /stt):
   * Content-Type: application/octet-stream -> raw PCM, 16 kHz, 16-bit LE, mono (ESP32)
@@ -116,9 +125,42 @@ Person: Happy, tilt your head left and right.
 You: Like a curious puppy! Do I look cute?
 [HEAD: tilt left, tilt right, center]"""
 
+SETTINGS_RULES = """
+
+## Your settings
+Some of how you behave is set by settings saved inside your body, which you keep even when you are
+switched off. When the person asks you to change one of them (speak louder or quieter, wait longer
+before answering, stop turning toward them, ...), add ONE line at the very end of your answer:
+[SET: volume=50]
+Change several at once like this: [SET: volume=50, pause=2]. Back to the factory settings: [SET: reset].
+Use only the names below, with a number inside the range shown. For "a bit louder" or "a little
+longer", change the current value by about a fifth of the range; for "much", by more.
+In your answer, say in plain words what you changed. The tag is removed before you speak, so never
+mention the tag itself, and only change settings when asked. When asked about your settings, just
+answer from the list, without a tag.
+
+Your current settings (name = value, allowed range: what it does):
+{settings}"""
+
+SETTING_HELP = {   # what each robot setting means, for the AI. The robot defines names, values and ranges.
+    "volume": "how loud you speak, in percent",
+    "pause": "seconds of quiet after which you stop listening and answer (longer = people can "
+             "pause to think without being cut off)",
+    "follow_up": "seconds after your answer during which people can reply without saying your "
+                 "name (0 = they always have to say your name)",
+    "wake_level": "how loud a sound must be to start listening (higher = less sensitive, "
+                  "ignores more background noise; lower = hears quieter voices)",
+    "nod": "how strongly you nod along while you speak (0 = no nodding)",
+    "sway": "how much your head sways while you speak (0 = not at all, 1 = normal)",
+    "head_speed": "how fast your head may move, in degrees per second",
+    "turn_to_voice": "1 = turn your head toward the person who speaks to you, 0 = don't",
+}
+ON_OFF = {"on": 1, "yes": 1, "true": 1, "off": 0, "no": 0, "false": 0}
+
 REMEMBER_TAG = re.compile(r"\[\s*REMEMBER\s*:\s*(.*?)\s*\]", re.I | re.S)
 HEAD_TAG = re.compile(r"\[\s*HEAD\s*:\s*(.*?)\s*\]", re.I | re.S)
-UNCLOSED_TAG = re.compile(r"\[\s*(REMEMBER|HEAD)\b.*$", re.I | re.S)   # cut off by max_tokens
+SET_TAG = re.compile(r"\[\s*SET\s*:\s*(.*?)\s*\]", re.I | re.S)
+UNCLOSED_TAG = re.compile(r"\[\s*(REMEMBER|HEAD|SET)\b.*$", re.I | re.S)   # cut off by max_tokens
 HEAD_MOVES = {"left": "left", "right": "right", "up": "up", "upward": "up", "upwards": "up",
               "down": "down", "downward": "down", "downwards": "down",
               "center": "center", "centre": "center", "middle": "center", "forward": "center",
@@ -166,6 +208,57 @@ def head_moves_from_request(text: str) -> list:
     if len(moves) > 1 and moves[-1] != "center":
         moves.append("center")   # "left and right" -> come back to the middle afterwards
     return moves[:MAX_HEAD_MOVES]
+
+
+# ---------------------------------------------------------------- settings (kept on the robot)
+
+robot_settings = {}   # the robot's latest report: name -> (value, low, high)
+
+
+def parse_robot_settings(header: str) -> dict:
+    """ "volume=70/0-100,pause=3/0.3-5" -> {"volume": (70.0, 0.0, 100.0), "pause": (3.0, 0.3, 5.0)}"""
+    found = {}
+    for m in re.finditer(r"([a-z_]+)\s*=\s*(-?[\d.]+)\s*/\s*(-?[\d.]+)\s*-\s*(-?[\d.]+)", header or ""):
+        try:
+            found[m.group(1)] = tuple(float(m.group(i)) for i in (2, 3, 4))
+        except ValueError:
+            pass
+    return found
+
+
+def num(x: float) -> str:
+    """70.0 -> "70", 1.25 -> "1.25" """
+    return f"{x:.3g}" if abs(x) < 1000 else str(round(x))
+
+
+def setting_changes(tags: list, known: dict) -> list:
+    """The changes from the [SET: ...] tags, checked against the robot's settings and clamped to
+    their ranges: e.g. ["volume=50", "pause=2"], or ["reset"]. Accepts "volume=50", "volume: 50",
+    "volume to 50" and "on"/"off" for 1/0."""
+    changes = {}
+    for item in ",".join(tags).lower().split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if item in ("reset", "defaults", "default", "factory"):
+            changes = {"reset": None}   # anything after a reset still applies on top of it
+            continue
+        m = (re.fullmatch(r"([a-z_ ]+?)\s*[=:]\s*(-?[\d.]+|[a-z]+)", item)
+             or re.fullmatch(r"([a-z_ ]+?)\s+to\s+(-?[\d.]+|[a-z]+)", item))
+        if not m:
+            continue
+        name, value = m.group(1).strip().replace(" ", "_"), m.group(2)
+        if known and name not in known:
+            print(f"  (unknown setting ignored: {item})")
+            continue
+        try:
+            v = float(ON_OFF[value]) if value in ON_OFF else float(value)
+        except ValueError:
+            continue
+        if name in known:
+            v = min(max(v, known[name][1]), known[name][2])
+        changes[name] = v
+    return ["reset" if k == "reset" else f"{k}={num(v)}" for k, v in changes.items()]
 
 
 # ---------------------------------------------------------------- audio helpers
@@ -328,8 +421,12 @@ def remember(facts: list) -> list:
     return saved
 
 
-def system_prompt() -> str:
+def system_prompt(settings: dict = None) -> str:
     prompt = personality + ("" if args.no_head else HEAD_RULES)
+    if settings and not args.no_settings:
+        listed = "\n".join(f"- {k} = {num(v)} ({num(lo)}-{num(hi)}): {SETTING_HELP.get(k, '')}".rstrip(": ")
+                           for k, (v, lo, hi) in settings.items())
+        prompt += SETTINGS_RULES.format(settings=listed)
     if not args.memory:
         return prompt
     memories = read_memories()
@@ -339,10 +436,12 @@ def system_prompt() -> str:
 
 # ---------------------------------------------------------------- the brain (LM Studio)
 
-def ask_llm(text: str) -> dict:
-    """Send what the person said to Gemma in LM Studio (OpenAI-compatible API)."""
+def ask_llm(text: str, settings: dict = None) -> dict:
+    """Send what the person said to Gemma in LM Studio (OpenAI-compatible API).
+    settings: the robot's current settings (name -> (value, low, high)), so Happy can change them."""
+    settings = settings if settings is not None else robot_settings
     with history_lock:
-        messages = [{"role": "system", "content": system_prompt()}] + history + \
+        messages = [{"role": "system", "content": system_prompt(settings)}] + history + \
                    [{"role": "user", "content": text}]
     payload = {
         "model": args.lm_model,
@@ -364,7 +463,8 @@ def ask_llm(text: str) -> dict:
     raw = (data["choices"][0]["message"].get("content") or "").strip()
     facts = REMEMBER_TAG.findall(raw)
     moves = head_moves(HEAD_TAG.findall(raw))
-    reply = UNCLOSED_TAG.sub("", HEAD_TAG.sub("", REMEMBER_TAG.sub("", raw))).strip()   # never speak the tags
+    changes = setting_changes(SET_TAG.findall(raw), settings) if settings and not args.no_settings else []
+    reply = UNCLOSED_TAG.sub("", SET_TAG.sub("", HEAD_TAG.sub("", REMEMBER_TAG.sub("", raw)))).strip()   # never speak the tags
     if not moves and not args.no_head:
         moves = head_moves_from_request(text)
         if moves:
@@ -372,7 +472,8 @@ def ask_llm(text: str) -> dict:
     saved = remember(facts)
 
     # the history keeps the head tag, so the model sees itself using it (and keeps doing so)
-    remembered_reply = reply + (f"\n[HEAD: {', '.join(moves)}]" if moves else "")
+    remembered_reply = reply + (f"\n[HEAD: {', '.join(moves)}]" if moves else "") \
+                              + (f"\n[SET: {', '.join(changes)}]" if changes else "")
     with history_lock:
         history.extend([{"role": "user", "content": text},
                         {"role": "assistant", "content": remembered_reply}])
@@ -381,6 +482,9 @@ def ask_llm(text: str) -> dict:
     if moves:
         result["head"] = moves
         print(f"  head   : {', '.join(moves)}")
+    if changes:
+        result["set"] = changes
+        print(f"  set    : {', '.join(changes)}")
     if saved:
         result["remembered"] = saved
         for fact in saved:
@@ -409,6 +513,10 @@ def speak(text: str, rate: int = SAMPLE_RATE) -> np.ndarray:
 # ---------------------------------------------------------------- HTTP
 
 class Handler(BaseHTTPRequestHandler):
+    # give up on a client that stops sending mid-upload (e.g. the robot lost Wi-Fi),
+    # instead of keeping a thread waiting for the rest forever
+    timeout = 30
+
     def _send(self, code: int, body: bytes, ctype: str, headers: dict = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -465,9 +573,18 @@ class Handler(BaseHTTPRequestHandler):
                 Path(args.save_dir, "last_recording_clean.wav").write_bytes(to_wav(audio, SAMPLE_RATE))
         return audio
 
-    def _hear_and_answer(self, audio: np.ndarray, need_name: bool = False) -> dict:
+    def _robot_settings(self) -> dict:
+        """The settings the robot sent with this request (X-Happy-Settings); remembered for /chat."""
+        global robot_settings
+        found = parse_robot_settings(self.headers.get("X-Happy-Settings"))
+        if found:
+            robot_settings = found
+        return found
+
+    def _hear_and_answer(self, audio: np.ndarray, need_name: bool = False, settings: dict = None) -> dict:
         """Whisper + LM Studio. Prints the conversation to the console/log.
-        need_name: hands-free recording, only answer if the wake word was heard."""
+        need_name: hands-free recording, only answer if the wake word was heard.
+        settings: the robot's current settings, or None for the last ones it reported."""
         if len(audio) < SAMPLE_RATE // 4:
             return {"text": "", "reply": "", "note": "audio too short"}
         peak = float(np.max(np.abs(audio)))
@@ -481,7 +598,7 @@ class Handler(BaseHTTPRequestHandler):
             print("  (ignored: no wake word)")
             return result
         if result["text"] and not args.no_llm:
-            result.update(ask_llm(result["text"]))
+            result.update(ask_llm(result["text"], settings))
             print(f"  happy  : {result.get('reply') or result.get('llm_error')}")
         return result
 
@@ -495,6 +612,10 @@ class Handler(BaseHTTPRequestHandler):
                                   "voice": None if tts is None else args.voice})
         elif self.path == "/memory":
             self._send_json(200, {"file": args.memory or None, "memories": read_memories()})
+        elif self.path == "/settings":
+            self._send_json(200, {"settings": {k: {"value": v, "min": lo, "max": hi}
+                                               for k, (v, lo, hi) in robot_settings.items()},
+                                  "note": "as the robot last reported them; it sends them with every recording"})
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -515,7 +636,8 @@ class Handler(BaseHTTPRequestHandler):
         if audio is None:
             return
         need_name = self.headers.get("X-Happy-Wake") == "1" and bool(args.wake_words)
-        result = self._hear_and_answer(audio, need_name)
+        # robot firmware without settings sends none: then don't offer Happy any settings
+        result = self._hear_and_answer(audio, need_name, self._robot_settings())
         reply = result.get("reply") or ""
         if not reply and result.get("llm_error"):
             reply = "Sorry, my brain is not answering right now."
@@ -528,6 +650,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, float_to_pcm16(speech), "audio/L16; rate=16000; channels=1",
                    {"X-Happy-Text": q(result.get("text")), "X-Happy-Reply": q(reply),
                     "X-Happy-Head": ",".join(result.get("head") or []),
+                    "X-Happy-Set": ",".join(result.get("set") or []),
                     "X-Happy-Ignored": "1" if result.get("ignored") else "0"})
 
     def _chat(self):
@@ -578,6 +701,8 @@ def main():
                    help="long-term memory file ('' to disable)")
     p.add_argument("--no-llm", action="store_true", help="speech-to-text only, skip LM Studio")
     p.add_argument("--no-head", action="store_true", help="don't tell Happy it can turn its head")
+    p.add_argument("--no-settings", action="store_true",
+                   help="don't let Happy change the robot's settings (volume, pause, ...) by voice")
     p.add_argument("--voice", default="af_heart",
                    help="Kokoro voice, e.g. af_heart, af_bella, am_michael, bm_george, am_puck")
     p.add_argument("--speed", type=float, default=1.0, help="speaking speed, e.g. 0.9 or 1.2")
@@ -619,7 +744,7 @@ def main():
         server = Server((args.host, args.port), Handler)
     except OSError as e:
         raise SystemExit(f"Port {args.port} is busy ({e}). Is another stt_server.py already running?")
-    print(f"Listening on http://{args.host}:{args.port}  (POST /talk /stt /chat /say, GET /health)")
+    print(f"Listening on http://{args.host}:{args.port}  (POST /talk /stt /chat /say, GET /health /memory /settings)")
     server.serve_forever()
 
 

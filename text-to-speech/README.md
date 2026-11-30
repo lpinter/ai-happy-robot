@@ -158,7 +158,7 @@ Sound settings at the top of the sketch:
 
 | Setting | Default | Change it when... |
 |---------|---------|-------------------|
-| `VOLUME` | `70` | It distorts, or the board resets while talking (lower it); it's too quiet (raise it, max 100) |
+| `VOLUME` | `70` | It distorts, or the board resets while talking (lower it); it's too quiet (raise it, max 100). Or just say "Happy, speak louder": a volume changed by voice is saved on the robot and wins over this default ("Happy, reset your settings" goes back) |
 | `MAX_REPLY_SECONDS` | `30` | Answers get cut off (raise it; each second uses 32 KB of PSRAM) |
 
 ## Step 9: Keep your voice settings in autostart

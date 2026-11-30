@@ -1,5 +1,5 @@
 # Compile and upload a sketch. If a serial monitor is holding the port, stop it
-# first and open a monitor again after the upload.
+# first. After the upload, open a serial monitor window whenever the port is present.
 #   powershell -File tools/upload.ps1 -Port COM5 -Fqbn <fqbn> -Sketch <dir> [-Baud 115200]
 param(
     [Parameter(Mandatory)][string]$Port,
@@ -24,10 +24,19 @@ if ($monitors) {
 arduino-cli compile --fqbn $Fqbn --upload --port $Port $Sketch
 $result = $LASTEXITCODE
 
-if ($monitors) {
+# Wait for the board to reboot and its USB port to come back (up to ~10 s).
+$portUp = $false
+for ($i = 0; $i -lt 20 -and -not $portUp; $i++) {
+    Start-Sleep -Milliseconds 500
+    $portUp = [System.IO.Ports.SerialPort]::GetPortNames() -contains $Port
+}
+
+if ($portUp) {
+    Start-Sleep -Seconds 1   # give the port a moment to settle after it reappears
     Write-Host "Opening serial monitor on $Port at $Baud baud..."
-    Start-Sleep -Seconds 2   # let the board reboot and the USB port come back
     Start-Process arduino-cli -ArgumentList 'monitor', '--port', $Port, '--config', "baudrate=$Baud"
+} else {
+    Write-Host "$Port not detected - no serial monitor opened."
 }
 
 exit $result
