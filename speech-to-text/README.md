@@ -440,6 +440,13 @@ before it speaks. So "Is this quieter?" already plays at the new volume.
   display, measured again every second: red = weak (below -75 dBm), yellow = ok, green = good
   (-60 dBm and up). They stay over every face until "Happy, hide signal" (or "hide wifi signal").
   This one skips the AI too. On Happy's own network (no router) all bars stay grey
+- Mic level: "Happy, show level" (or "show voice level", "show sound level") puts 10 bars at the
+  bottom showing how loud the mic hears it, updated 10 times a second (log scale, `LEVEL_BAR_MIN`
+  to `LEVEL_BAR_MAX`). Red = quiet enough to count as silence, yellow = keeps a recording going,
+  green = loud enough to wake Happy; the white tick above the bars marks where green starts (the
+  higher of `wake_level` and 3x the room's noise). Handy for tuning `wake_level`. The bars drop
+  while Happy thinks or speaks (the mic isn't read then). "Happy, hide level" removes them. With
+  the signal bars up too, the level bars sit just above them
 - Every change also shows on the bottom line of the display for 30 seconds (`NOTICE_MS`), e.g.
   `volume 70 -> 50` (name in cyan, values in orange), or `settings reset`. Not while the settings
   list is up, as that shows the new value itself

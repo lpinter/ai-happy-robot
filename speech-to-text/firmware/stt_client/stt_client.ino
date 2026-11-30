@@ -40,6 +40,8 @@
 // (changed ones in orange), until Happy speaks again.
 // "Happy, show wifi signal" puts 10 signal bars along the bottom of the display (red = weak,
 // yellow = ok, green = good), updated every second, until "Happy, hide wifi signal".
+// "Happy, show voice level" does the same for the mic level, 10 times a second (red = silence,
+// yellow = keeps a recording going, green = wakes Happy), until "Happy, hide level".
 //
 // Board: ESP32S3 Dev Module, Flash 16MB, PSRAM "OPI PSRAM" (needed for the buffers).
 // Core:  esp32 by Espressif 3.x (uses ESP_I2S.h, same as mic_test and amp_test).
@@ -93,7 +95,7 @@ const int MAX_REPLY_SECONDS = 30;
 
 // Hands-free listening. Set SHOW_LEVELS = true to see the mic level and pick MIN_LEVEL.
 const bool  HANDS_FREE    = true;   // false = BOOT button only, like before
-const bool  SHOW_LEVELS   = false;  // print the mic level twice a second (for tuning)
+const bool  SHOW_LEVELS   = true;  // print the mic level twice a second (for tuning)
 const int   MIN_LEVEL     = 300;    // never start recording below this loudness...
 const float NOISE_FACTOR  = 3.0f;   // ...or below 3x the room's base noise
 const int   NOISE_WINDOW_MS = 3000; // the base noise is measured over the last 3 s of waiting...
@@ -110,8 +112,8 @@ const int   NOISY_VOICE_RESET_MS = 150;   // noisy room: a sound must last this 
 const int   NOISE_CLIP_MS = 500;    // this much pure room noise goes to the PC with each recording (0 = off)
 const int   START_MS      = 80;     // this much loud sound in a row starts a recording
 const int   SILENCE_MS    = 3000;    // this much quiet ends the recording, and it's sent to the PC right away
-const float SILENCE_DROP  = 0;      // > 0: quiet also = below this share of your speaking loudness
-                                    // (e.g. 0.1, only for rooms that get louder while you speak)
+const float SILENCE_DROP  = 0.15f;  // > 0: quiet also = below this share of your loudest moment in the
+                                    // recording (ignores short room sounds far quieter than your voice)
 const int   VOICE_RESET_MS = 50;    // a sound must last this long to break a silence (clicks don't count)
 const int   PREROLL_MS    = 300;    // sound kept from just before the start, so the first word isn't cut
 const int   MIN_SPEECH_MS = 300;    // shorter sounds (a clap, a door) are ignored
@@ -180,10 +182,28 @@ const int SIGNAL_DBM_EMPTY = -90;      // this weak (or weaker) = 0 bars
 const int SIGNAL_DBM_FULL  = -40;      // this strong (or stronger) = 10 bars
 const int SIGNAL_DBM_OK    = -75;      // below this = weak (red), the same limit the Serial Monitor warns at
 const int SIGNAL_DBM_GOOD  = -60;      // from this up = good (green); in between = ok (yellow)
-const int SIGNAL_TOP       = 116;      // the bars use rows 116-127
 volatile bool signalShown = false;
 volatile int  signalDbm = 0;           // latest reading (0 = not connected to a router), set by faceTask
 extern volatile bool apMode;           // defined with the Wi-Fi code below
+
+// "Happy, show (voice/sound) level": 10 bars show how loud the mic hears it, the loudest moment of
+// every 1/10 s, until "Happy, hide level". Red = quiet enough to count as silence (ends a recording),
+// yellow = keeps a recording going but doesn't start one, green = loud enough to start one (wake Happy).
+// A small white tick above the bars marks where green starts. While Happy thinks or speaks the
+// mic isn't read, so the bars drop to nothing. With the signal bars up too, these go above them.
+const float LEVEL_BAR_MIN = 20;        // this quiet (or quieter) = 0 bars
+const float LEVEL_BAR_MAX = 5000;      // this loud (or louder) = 10 bars (log scale in between)
+const int   LEVEL_REFRESH_MS = 100;
+volatile bool levelShown = false;
+volatile float levelPeak = 0;          // loudest mic block since faceTask last looked (readBlock, core 1)
+portMUX_TYPE levelMux = portMUX_INITIALIZER_UNLOCKED;
+extern volatile float wakeLevelNow;    // settings, defined below
+
+// The bar rows along the bottom edge: row 0 (the bottom one) is the signal if it's up, else the
+// level. Each row is 15 px: up to 12 px of bars and room for the level's threshold tick above them.
+const int BAR_ROW_H = 15;
+int barRows() { return (signalShown ? 1 : 0) + (levelShown ? 1 : 0); }
+int barsTop() { return 128 - BAR_ROW_H * barRows(); }   // the first row the bars use (128 = none)
 
 // The face to go back to when Happy isn't busy: the settings list if it's up, else the normal face.
 Face restingFace() { return settingsShown ? FACE_SETTINGS : FACE_IDLE; }
@@ -440,22 +460,46 @@ int signalBars(int dbm) {
   return constrain((dbm - SIGNAL_DBM_EMPTY) * 10 / (SIGNAL_DBM_FULL - SIGNAL_DBM_EMPTY), 0, 10);
 }
 
-// 10 bars along the bottom edge, rising from left to right like a phone's signal icon. The filled
-// ones take the colour of the reading (red/yellow/green), the rest are dark grey.
-void drawSignal() {
-  int dbm = signalDbm;
-  int bars = signalBars(dbm);
-  uint16_t c = dbm < SIGNAL_DBM_OK ? 0xF800 : dbm < SIGNAL_DBM_GOOD ? 0xFFE0 : 0x07E0;   // red, yellow, green
-  const uint16_t OFF = 0x2104;                     // dark grey
+const uint16_t BAR_RED = 0xF800, BAR_YELLOW = 0xFFE0, BAR_GREEN = 0x07E0, BAR_OFF = 0x2104;   // OFF = dark grey
+
+// 10 bars standing on row `base`, rising from left to right like a phone's signal icon. The first
+// `bars` are filled with colour c, the rest are dark grey. tick >= 0: a white mark above bar `tick`.
+void drawBars(int base, int bars, uint16_t c, int tick = -1) {
   for (int i = 0; i < 10; i++) {
     int x0 = 5 + i * 12, h = 3 + i;                // 10 px wide, 2 px apart, 3-12 px high
-    for (int y = 127 - h + 1; y <= 127; y++)
-      for (int x = x0; x < x0 + 10; x++) px(x, y, i < bars ? c : OFF);
+    for (int y = base - h + 1; y <= base; y++)
+      for (int x = x0; x < x0 + 10; x++) px(x, y, i < bars ? c : BAR_OFF);
   }
+  if (tick >= 0)
+    for (int y = base - 14; y <= base - 13; y++)
+      for (int x = 5 + tick * 12; x < 15 + tick * 12; x++) px(x, y, TEXT);
 }
 
-// The "volume 70 -> 50" line along the bottom edge (rows 119-126), centred. With the signal bars
-// up, it sits just above them instead.
+uint16_t signalColor(int dbm) { return dbm < SIGNAL_DBM_OK ? BAR_RED : dbm < SIGNAL_DBM_GOOD ? BAR_YELLOW : BAR_GREEN; }
+
+// How many of the 10 bars a mic level fills (log scale: each bar = the same step in loudness).
+int levelBars(float level) {
+  if (level <= LEVEL_BAR_MIN) return 0;
+  return constrain((int)lroundf(10 * logf(level / LEVEL_BAR_MIN) / logf(LEVEL_BAR_MAX / LEVEL_BAR_MIN)), 0, 10);
+}
+
+// What listenForSpeech does with a sound this loud: the levels where yellow and green start.
+float levelEndAt()   { return max((float)END_MIN_LEVEL, noise * END_FACTOR); }
+float levelStartAt() { return max((float)wakeLevelNow, noise * NOISE_FACTOR); }
+uint16_t levelColor(float level) {
+  return level >= levelStartAt() ? BAR_GREEN : level >= levelEndAt() ? BAR_YELLOW : BAR_RED;
+}
+
+// The bar rows: the signal on the bottom row, the level on the bottom row or just above the signal.
+void drawBarRows(float level) {
+  int base = 127;
+  if (signalShown) { drawBars(base, signalBars(signalDbm), signalColor(signalDbm)); base -= BAR_ROW_H; }
+  if (levelShown)
+    drawBars(base, levelBars(level), levelColor(level), constrain(levelBars(levelStartAt()) - 1, 0, 9));
+}
+
+// The "volume 70 -> 50" line along the bottom edge (rows 119-126), centred. With the signal or
+// level bars up, it sits just above them instead.
 void drawNotice() {
   char buf[sizeof(noticeText)];
   int split;
@@ -468,14 +512,15 @@ void drawNotice() {
   char rest[sizeof(buf)];
   strcpy(rest, buf + split);
   buf[split] = 0;
-  int y = signalShown ? SIGNAL_TOP - 10 : 119;
+  int y = barRows() ? barsTop() - 9 : 119;
   x = drawText(x, y, buf, EYES);
   drawText(x, y, rest, SMILE);
 }
 
 // mouth = 0..18 (how open while speaking), dots = 0..3 (thinking animation),
 // look = how many pixels the eyes are moved sideways (toward a sound)
-void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice) {
+// level = the mic level for the level bars (if shown)
+void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice, float level) {
   memset(fb, 0, sizeof(fb));
   int eyeH = blink ? 2 : 18;
   switch (f) {
@@ -515,7 +560,7 @@ void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice) {
       break;
   }
   if (notice && f != FACE_SETTINGS) drawNotice();
-  if (signalShown) drawSignal();
+  drawBarRows(level);
   oledShow();
 }
 
@@ -535,7 +580,10 @@ void faceTask(void*) {
   uint32_t lastSeq = 0;            // noticeSeq last drawn (0 = no notice on screen)
   int lastSignal = -1000;          // signal reading last drawn (-1000 = bars not on screen)
   unsigned long nextSignalAt = 0;  // when to measure the signal again
-  float lookX = 0;                 // smoothed eye shift in pixels, so the eyes glide over
+  int lastLevel = -1;              // level bars last drawn (bars, colour, tick; -1 = not on screen)
+  unsigned long nextLevelAt = 0;   // when to take the next mic level
+  float level = 0;                 // the loudest mic block of the last LEVEL_REFRESH_MS
+  float lookX = 0;                // smoothed eye shift in pixels, so the eyes glide over
   while (true) {
     Face f = face;
     if (settingsShown && f != FACE_SPEAK) f = FACE_SETTINGS;   // the list stays until Happy speaks
@@ -545,6 +593,13 @@ void faceTask(void*) {
       nextSignalAt = now + 1000;
     }
     if (!signalShown) nextSignalAt = now;                      // measure right away when shown again
+    if ((long)(now - nextLevelAt) >= 0) {                      // the loudest moment of the last 1/10 s
+      portENTER_CRITICAL(&levelMux);
+      level = levelPeak;
+      levelPeak = 0;
+      portEXIT_CRITICAL(&levelMux);
+      nextLevelAt = now + LEVEL_REFRESH_MS;
+    }
     bool blink = false;
     if (f == FACE_IDLE || f == FACE_LISTEN || f == FACE_THINK) {
       if (now >= nextBlink + 140) nextBlink = now + random(2000, 4500);
@@ -571,12 +626,16 @@ void faceTask(void*) {
     bool notice = (long)(noticeUntil - now) > 0;
     uint32_t seq = notice ? noticeSeq : 0;
     int sig = signalShown ? signalDbm : -1000;
+    uint16_t lc = levelColor(level);
+    int lvl = levelShown ? (levelBars(level) * 3 + (lc == BAR_GREEN ? 2 : lc == BAR_YELLOW)) * 16
+                           + levelBars(levelStartAt()) : -1;
     int key = ((f * 2 + blink) * 64 + look + 32) * 1000 + mouth * 10 + dots;
-    if (key != lastKey || seq != lastSeq || sig != lastSignal) {
-      drawFace(f, blink, mouth, dots, look, notice);
+    if (key != lastKey || seq != lastSeq || sig != lastSignal || lvl != lastLevel) {
+      drawFace(f, blink, mouth, dots, look, notice, level);
       lastKey = key;
       lastSeq = seq;
       lastSignal = sig;
+      lastLevel = lvl;
     }
     vTaskDelay(pdMS_TO_TICKS(30));
   }
@@ -638,7 +697,7 @@ const Setting SETTINGS[] = {   // names: at most 15 characters (NVS keys)
   {"volume",        &volumeNow,      VOLUME,                 0,                  100,  false},  // %
   {"pause",         &pauseNow,       SILENCE_MS / 1000.0f,   0.3f,               5,    false},  // s of quiet that end a recording
   {"follow_up",     &followUpNow,    FOLLOW_UP_MS / 1000.0f, 0,                  30,   false},  // s to reply without the name
-  {"wake_level",    &wakeLevelNow,   MIN_LEVEL,              END_MIN_LEVEL + 50, 3000, false},  // loudness that starts a recording
+  {"wake_level",    &wakeLevelNow,   MIN_LEVEL,              END_MIN_LEVEL + 50, 1500, false},  // loudness that starts a recording
   {"nod",           &nodNow,         SPEAK_NOD,              0,                  20,   false},  // nodding while speaking
   {"sway",          &swayNow,        SPEAK_SWAY,             0,                  3,    false},  // swaying while speaking
   {"head_speed",    &headSpeedNow,   MAX_SPEED,              10,                 120,  false},  // degrees per second
@@ -752,7 +811,7 @@ void drawSettingsScreen() {
   drawText(16, 2, "Settings", SMILE, 2);
   const int count = sizeof(SETTINGS) / sizeof(SETTINGS[0]);
   const int top = 22;
-  const int bottom = signalShown ? SIGNAL_TOP - 2 : 127;   // leave room for the signal bars
+  const int bottom = barRows() ? barsTop() - 1 : 127;   // leave room for the signal / level bars
   const int rowH = min(13, (bottom - top) / count);
   char buf[24];
   for (int i = 0; i < count; i++) {
@@ -1051,6 +1110,11 @@ size_t readBlock(int16_t* out, float& level) {
   float mean = (float)sum / n;
   float var = (float)sumSq / n - mean * mean;
   level = var > 0 ? sqrtf(var) : 0;
+  if (levelShown) {              // for the level bars: faceTask takes the loudest block every 1/10 s
+    portENTER_CRITICAL(&levelMux);
+    if (level > levelPeak) levelPeak = level;
+    portEXIT_CRITICAL(&levelMux);
+  }
   return n;
 }
 
@@ -1181,16 +1245,19 @@ size_t listenForSpeech() {
   if (speakerKnown) Serial.printf("Speaker at %+.0f deg: only their voice keeps the recording going.\n", speakerAngle);
 
   int quiet = 0, voiced = loud, loudRun = 0;
-  float smooth = level, speechLevel = level, endLevel = baseEnd;
+  float smooth = level, speechLevel = level, peakLevel = level, endLevel = baseEnd;
   while (n < limit && quiet < silenceBlocks) {
     size_t got = readBlock(block, level);
     for (size_t i = 0; i < got && n < limit; i++) pcm[n++] = block[i];
     smooth += (level - smooth) * 0.5f;                           // ~30 ms smoothing
     if (smooth > speechLevel) speechLevel = smooth;              // follow your voice up quickly...
     else speechLevel += (smooth - speechLevel) * 0.005f;         // ...and down only very slowly
+    if (smooth > peakLevel) peakLevel = smooth;                  // your loudest moment (never sinks)
     if (noisyRoom)   // below the noise's loud moments = you stopped; but never cut off your own voice
       endLevel = max(baseEnd, min(noisePeak * NOISY_END_FACTOR, speechLevel * NOISY_END_MAX));
-    bool isQuiet = smooth < endLevel || (SILENCE_DROP > 0 && smooth < speechLevel * SILENCE_DROP);
+    // SILENCE_DROP compares with your loudest moment, not speechLevel: speechLevel sinks back to
+    // the room's short bursts (a clock, a keyboard) within seconds, and then they'd keep it going
+    bool isQuiet = smooth < endLevel || (SILENCE_DROP > 0 && smooth < peakLevel * SILENCE_DROP);
     if (!isQuiet && loudRun == 0) who = WHO_PENDING;             // a new loud stretch: whose is it?
     trackSound(block, got, !isQuiet);           // measures the direction of every loud stretch
 
@@ -1230,7 +1297,7 @@ size_t listenForSpeech() {
     if (SHOW_LEVELS && millis() - lastShow > 500) {
       const char* whoName[] = {"?", "speaker", "other", "unsure"};
       Serial.printf("rec level %5.0f   end %5.0f   speech %5.0f   quiet %4d ms   %s\n",
-                    smooth, max(endLevel, speechLevel * SILENCE_DROP), speechLevel, quiet * BLOCK_MS,
+                    smooth, max(endLevel, peakLevel * SILENCE_DROP), speechLevel, quiet * BLOCK_MS,
                     follow ? whoName[who] : "");
       lastShow = millis();
     }
@@ -1304,9 +1371,13 @@ bool talkToHappy(size_t samples, bool needName) {
   // remember where the voice came from now: thinking can take longer than GAZE_HOLD_MS
   // and start turning toward it right away, while Happy thinks (neckTask glides there)
   bool heardSide = LOOK_AT_SOUND && (long)(gazeUntil - millis()) > 0;
-  float oldPan = facePan;          // to turn back if Happy doesn't answer after all
-  if (USE_SERVOS && ANIMATE_NECK && turnToVoiceNow > 0.5f && heardSide) {
-    facePan = constrain(gazeAngle, -NECK_RANGE[0], NECK_RANGE[0]);
+  float voicePan = constrain(gazeAngle, -NECK_RANGE[0], NECK_RANGE[0]);
+  bool turnToVoice = USE_SERVOS && ANIMATE_NECK && turnToVoiceNow > 0.5f && heardSide;
+  // Waiting for "Happy": turn only once the PC says the words were for Happy, so room sounds
+  // that start a recording don't make the head turn there and back. A follow-up is always
+  // answered: turn right away, while Happy thinks.
+  if (turnToVoice && !needName) {
+    facePan = voicePan;
     Serial.printf("Turning to the voice: %+.0f deg\n", facePan);
   }
   face = FACE_THINK;
@@ -1340,9 +1411,12 @@ bool talkToHappy(size_t samples, bool needName) {
   if (http.header("X-Happy-Ignored") == "1") {
     Serial.println("(not talking to Happy - say \"Happy\" to wake it)");
     http.end();
-    facePan = oldPan;            // it wasn't for Happy: turn back to whoever it was facing
-    face = restingFace();
+    face = restingFace();        // it wasn't for Happy: the head never turned
     return false;
+  }
+  if (turnToVoice && needName) {
+    facePan = voicePan;
+    Serial.printf("Turning to the voice: %+.0f deg\n", facePan);
   }
   // Happy heard words meant for it: hide the settings list now, before the answer downloads and plays
   if (http.header("X-Happy-Text").length()) settingsShown = false;
@@ -1359,6 +1433,11 @@ bool talkToHappy(size_t samples, bool needName) {
   if (show == "signal" || show == "hide_signal") {
     signalShown = show == "signal";
     Serial.println(signalShown ? "Signal bars: on" : "Signal bars: off");
+  }
+  // "Happy, show / hide (voice/sound) level": the same for the mic level bars
+  if (show == "level" || show == "hide_level") {
+    levelShown = show == "level";
+    Serial.println(levelShown ? "Level bars: on" : "Level bars: off");
   }
 
   // download the whole answer first, then play it (no gaps if Wi-Fi stutters)

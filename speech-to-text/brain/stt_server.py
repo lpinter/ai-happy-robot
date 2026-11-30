@@ -10,7 +10,8 @@ Endpoints:
                 X-Happy-Head (head moves, e.g. "left,right,center"; empty = none),
                 X-Happy-Set (settings to change and save on the robot, e.g. "volume=50"; empty = none),
                 X-Happy-Show ("settings" = show the settings on the display instead of the face,
-                "signal" / "hide_signal" = show / hide the Wi-Fi signal bars)
+                "signal" / "hide_signal" = show / hide the Wi-Fi signal bars,
+                "level" / "hide_level" = show / hide the mic level bars)
                 request header X-Happy-Wake: 1 -> only answer if the text contains a wake word
                 (hands-free mode); otherwise the response is empty with X-Happy-Ignored: 1
                 request header X-Happy-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
@@ -39,7 +40,8 @@ the robot's ranges, and sends them back in X-Happy-Set. The robot applies and sa
 "Happy, show settings" skips the AI: the answer is "Here are my settings." with X-Happy-Show:
 settings, and the robot lists the setting names and values on its display.
 "Happy, show (wifi) signal" / "hide (wifi) signal" also skip the AI: X-Happy-Show: signal / hide_signal
-turns the robot's Wi-Fi signal bars on or off.
+turns the robot's Wi-Fi signal bars on or off; "show (voice/sound) level" / "hide level" (level /
+hide_level) does the same for its mic level bars.
 
 Audio in (/talk and /stt):
   * Content-Type: application/octet-stream -> raw PCM, 16 kHz, 16-bit LE, mono (ESP32)
@@ -170,9 +172,25 @@ UNCLOSED_TAG = re.compile(r"\[\s*(REMEMBER|HEAD|SET)\b.*$", re.I | re.S)   # cut
 # "Happy, show settings" / "show me your settings": the robot shows them on its display (X-Happy-Show)
 SHOW_SETTINGS = re.compile(r"\b(show|display|list)\b.*\bsettings?\b", re.I)
 SHOW_SETTINGS_REPLY = "Here are my settings."
-# "Happy, show (wifi) signal" / "hide (wifi) signal": signal bars on the robot's display (X-Happy-Show)
-SIGNAL_CMD = re.compile(r"\b(show|display|hide)\b.*\bsignal\b", re.I)
-SIGNAL_REPLY = {"show": "Here is my Wi-Fi signal.", "hide": "Okay, signal hidden."}
+# Bars on the robot's display, shown or hidden by a fixed command (X-Happy-Show: <name> / hide_<name>):
+# "Happy, show (wifi) signal" / "hide (wifi) signal", "Happy, show (voice/sound) level" / "hide level"
+BAR_DISPLAYS = {   # name -> (what the person says, Happy's answer to show, to hide)
+    "signal": (re.compile(r"\b(show|display|hide)\b.*\bsignal\b", re.I),
+               "Here is my Wi-Fi signal.", "Okay, signal hidden."),
+    "level": (re.compile(r"\b(show|display|hide)\b.*\blevels?\b", re.I),
+              "Here is how loud I hear you.", "Okay, level hidden."),
+}
+
+
+def bar_display_command(text: str):
+    """ "show wifi signal" -> ("signal", "Here is my Wi-Fi signal."), "hide level" -> ("hide_level", ...),
+    anything else -> None."""
+    for name, (pattern, show_reply, hide_reply) in BAR_DISPLAYS.items():
+        m = pattern.search(text or "")
+        if m:
+            hide = m.group(1).lower() == "hide"
+            return ("hide_" + name, hide_reply) if hide else (name, show_reply)
+    return None
 HEAD_MOVES = {"left": "left", "right": "right", "up": "up", "upward": "up", "upwards": "up",
               "down": "down", "downward": "down", "downwards": "down",
               "center": "center", "centre": "center", "middle": "center", "forward": "center",
@@ -609,13 +627,12 @@ class Handler(BaseHTTPRequestHandler):
             result["ignored"] = True
             print("  (ignored: no wake word)")
             return result
-        signal = SIGNAL_CMD.search(result["text"] or "")
-        if signal:
-            # a fixed command, no AI needed: the robot shows or hides its Wi-Fi signal bars
-            hide = signal.group(1).lower() == "hide"
-            reply = SIGNAL_REPLY["hide" if hide else "show"]
-            result.update(reply=reply, show="hide_signal" if hide else "signal")
-            print(f"  happy  : {reply}  (signal bars {'off' if hide else 'on'})")
+        bars = bar_display_command(result["text"])
+        if bars:
+            # a fixed command, no AI needed: the robot shows or hides its signal / level bars
+            show, reply = bars
+            result.update(reply=reply, show=show)
+            print(f"  happy  : {reply}  (display: {show})")
             return result
         if result["text"] and SHOW_SETTINGS.search(result["text"]):
             # a fixed command, no AI needed: the robot draws its settings instead of the face
