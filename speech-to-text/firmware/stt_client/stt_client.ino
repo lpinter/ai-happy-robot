@@ -95,7 +95,7 @@ const int MAX_REPLY_SECONDS = 30;
 
 // Hands-free listening. Set SHOW_LEVELS = true to see the mic level and pick MIN_LEVEL.
 const bool  HANDS_FREE    = true;   // false = BOOT button only, like before
-const bool  SHOW_LEVELS   = true;  // print the mic level twice a second (for tuning)
+const bool  SHOW_LEVELS   = false;  // print the mic level twice a second (for tuning)
 const int   MIN_LEVEL     = 300;    // never start recording below this loudness...
 const float NOISE_FACTOR  = 3.0f;   // ...or below 3x the room's base noise
 const int   NOISE_WINDOW_MS = 3000; // the base noise is measured over the last 3 s of waiting...
@@ -200,8 +200,9 @@ portMUX_TYPE levelMux = portMUX_INITIALIZER_UNLOCKED;
 extern volatile float wakeLevelNow;    // settings, defined below
 
 // The bar rows along the bottom edge: row 0 (the bottom one) is the signal if it's up, else the
-// level. Each row is 15 px: up to 12 px of bars and room for the level's threshold tick above them.
-const int BAR_ROW_H = 15;
+// level. Each row is 16 px: a 1 px gap, the 8 px label, a 1 px gap, room for the level's threshold
+// tick (2 px), a 1 px gap and the 3 px bars.
+const int BAR_ROW_H = 16;
 int barRows() { return (signalShown ? 1 : 0) + (levelShown ? 1 : 0); }
 int barsTop() { return 128 - BAR_ROW_H * barRows(); }   // the first row the bars use (128 = none)
 
@@ -464,14 +465,15 @@ const uint16_t BAR_RED = 0xF800, BAR_YELLOW = 0xFFE0, BAR_GREEN = 0x07E0, BAR_OF
 
 // 10 bars standing on row `base`, rising from left to right like a phone's signal icon. The first
 // `bars` are filled with colour c, the rest are dark grey. tick >= 0: a white mark above bar `tick`.
-void drawBars(int base, int bars, uint16_t c, int tick = -1) {
+void drawBars(int base, const char* label, int bars, uint16_t c, int tick = -1) {
+  drawText(5, base - 14, label, TEXT);
   for (int i = 0; i < 10; i++) {
-    int x0 = 5 + i * 12, h = 3 + i;                // 10 px wide, 2 px apart, 3-12 px high
+    int x0 = 5 + i * 12, h = 3;                    // 10 px wide, 2 px apart, 3 px high
     for (int y = base - h + 1; y <= base; y++)
       for (int x = x0; x < x0 + 10; x++) px(x, y, i < bars ? c : BAR_OFF);
   }
   if (tick >= 0)
-    for (int y = base - 14; y <= base - 13; y++)
+    for (int y = base - 5; y <= base - 4; y++)
       for (int x = 5 + tick * 12; x < 15 + tick * 12; x++) px(x, y, TEXT);
 }
 
@@ -493,9 +495,9 @@ uint16_t levelColor(float level) {
 // The bar rows: the signal on the bottom row, the level on the bottom row or just above the signal.
 void drawBarRows(float level) {
   int base = 127;
-  if (signalShown) { drawBars(base, signalBars(signalDbm), signalColor(signalDbm)); base -= BAR_ROW_H; }
+  if (signalShown) { drawBars(base, "Wi-Fi signal", signalBars(signalDbm), signalColor(signalDbm)); base -= BAR_ROW_H; }
   if (levelShown)
-    drawBars(base, levelBars(level), levelColor(level), constrain(levelBars(levelStartAt()) - 1, 0, 9));
+    drawBars(base, "Sound level", levelBars(level), levelColor(level), constrain(levelBars(levelStartAt()) - 1, 0, 9));
 }
 
 // The "volume 70 -> 50" line along the bottom edge (rows 119-126), centred. With the signal or

@@ -1,4 +1,4 @@
-.PHONY: restart check-server upload
+.PHONY: restart check-server upload serial
 
 # Robot firmware upload (override on the command line, e.g. make upload PORT=COM7)
 PORT   ?= COM3
@@ -18,3 +18,7 @@ BAUD   ?= 115200
 # A serial monitor holding the port is stopped first; a monitor opens after the upload if the port is detected.
 upload:
 	powershell -NoProfile -ExecutionPolicy Bypass -File tools/upload.ps1 -Port $(PORT) -Fqbn "$(FQBN)" -Sketch $(SKETCH) -Baud $(BAUD)
+
+# Open a serial monitor on the robot's port in a separate window.
+serial:
+	powershell -NoProfile -Command "Start-Process arduino-cli -ArgumentList 'monitor','--port','$(PORT)','--config','baudrate=$(BAUD)'"

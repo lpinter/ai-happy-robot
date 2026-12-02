@@ -149,7 +149,7 @@ cd D:\_Laci\_Current\Projects\Git\AI\ai-happy-robot\speech-to-text\brain
 .venv\Scripts\python.exe stt_server.py
 ```
 
-The **first start downloads the models** (Whisper ~460 MB, Kokoro ~330 MB, plus a small language
+The **first start downloads the models** (Whisper ~1.6 GB, Kokoro ~330 MB, plus a small language
 pack), which takes a few minutes. Later starts take about 20 seconds. It's ready when it prints:
 ```
 Listening on http://0.0.0.0:8000  (POST /talk /stt /chat /say, GET /health /memory /settings)
@@ -162,7 +162,7 @@ Useful options (add them after `stt_server.py`):
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `--model` | `small` | Whisper size: `base.en` (faster), `small`, `turbo` (more accurate, more GPU memory) |
+| `--model` | `large-v3-turbo` | Whisper size: `small` (less GPU memory: ~1.4 GB instead of ~4.6 GB, but mishears more), `medium`, `large-v3-turbo` |
 | `--language` | `en` | Language you speak to Happy, or `auto` |
 | `--port` | `8000` | Port the ESP32 connects to |
 | `--no-tts` | off | Skip loading Happy's voice. Starts faster, but the robot gets no spoken answer |
@@ -176,7 +176,7 @@ curl.exe http://localhost:8000/health
 ```
 Expected:
 ```json
-{"ok": true, "model": "small", "cuda": true, "llm": "google/gemma-4-26b-a4b-qat", "voice": "af_heart"}
+{"ok": true, "model": "large-v3-turbo", "cuda": true, "llm": "google/gemma-4-26b-a4b-qat", "voice": "af_heart"}
 ```
 If the server window says `Port 8000 is busy`, another copy is already running, for example the
 autostart task from Step 10. Stop it first (see Step 10).
@@ -520,7 +520,7 @@ powershell -ExecutionPolicy Bypass -File install_autostart.ps1 -Uninstall
 | On Happy-Robot: `HTTP error -1` | The firewall rule from Step 7 is missing, or the server isn't running |
 | `No PSRAM!` | Tools → PSRAM → **OPI PSRAM**, then upload again |
 | `You:` is empty / `peak` near 0 | Mic wiring (SD on GPIO 1, L/R to GND) or set `MIC_SLOT = 1` |
-| Whisper gets the words wrong | Play `last_recording.wav` and tune `GAIN_SHIFT`; speak 20–30 cm from the mic; try `--model turbo` |
-| Answers are slow | Gemma and Whisper share the GPU. Use `--model base.en` or a smaller Gemma |
+| Whisper gets the words wrong | Play `last_recording.wav` and tune `GAIN_SHIFT`; speak 20–30 cm from the mic |
+| Answers are slow | Gemma and Whisper share the GPU. Use `--model small` (or `base.en`) or a smaller Gemma |
 | Happy calls itself by the wrong name | Edit `../examples/personality.md`, then restart the server |
 | Text is right but there's no sound, or the sound is bad | See the [text-to-speech guide](../text-to-speech/README.md) |

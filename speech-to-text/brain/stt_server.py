@@ -52,16 +52,21 @@ Audio in (/talk and /stt):
 Noise filter: before Whisper listens, spectral subtraction removes the room's steady noise using
 that noise clip (or, without one, the quietest moments of the recording). last_recording.wav is
 what the mic heard, last_recording_clean.wav what Whisper heard. Turn it off with --no-denoise.
+Noise alone soon overwrites those two, so the last ones Happy answered are also kept as
+last_prompt.wav and last_prompt_clean.wav.
+Then a low-cut filter takes away the boom below 200 Hz (--lowcut HZ, 0 = off). Whisper gets no
+initial_prompt on purpose: on noise alone it tends to repeat the prompt, which would contain "Happy".
 
 No ffmpeg needed. LM Studio's server must be running (`lms server start`).
 
-Run:   py stt_server.py --model small --language en
+Run:   py stt_server.py --model large-v3-turbo --language en
 """
 
 import argparse
 import io
 import json
 import re
+import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -170,14 +175,17 @@ HEAD_TAG = re.compile(r"\[\s*HEAD\s*:\s*(.*?)\s*\]", re.I | re.S)
 SET_TAG = re.compile(r"\[\s*SET\s*:\s*(.*?)\s*\]", re.I | re.S)
 UNCLOSED_TAG = re.compile(r"\[\s*(REMEMBER|HEAD|SET)\b.*$", re.I | re.S)   # cut off by max_tokens
 # "Happy, show settings" / "show me your settings": the robot shows them on its display (X-Happy-Show)
-SHOW_SETTINGS = re.compile(r"\b(show|display|list)\b.*\bsettings?\b", re.I)
+# Whisper often hears a short "show" through the robot's mic as "shoe" or "sure", so those count
+# too (e.g. "Happy shoe sound level!", "sure sound level.").
+SHOW = r"show|shows|shoe|shoes|sure|display"
+SHOW_SETTINGS = re.compile(rf"\b({SHOW}|list)\b.*\bsettings?\b", re.I)
 SHOW_SETTINGS_REPLY = "Here are my settings."
 # Bars on the robot's display, shown or hidden by a fixed command (X-Happy-Show: <name> / hide_<name>):
 # "Happy, show (wifi) signal" / "hide (wifi) signal", "Happy, show (voice/sound) level" / "hide level"
 BAR_DISPLAYS = {   # name -> (what the person says, Happy's answer to show, to hide)
-    "signal": (re.compile(r"\b(show|display|hide)\b.*\bsignal\b", re.I),
+    "signal": (re.compile(rf"\b({SHOW}|hide)\b.*\bsignal\b", re.I),
                "Here is my Wi-Fi signal.", "Okay, signal hidden."),
-    "level": (re.compile(r"\b(show|display|hide)\b.*\blevels?\b", re.I),
+    "level": (re.compile(rf"\b({SHOW}|hide)\b.*\blevels?\b", re.I),
               "Here is how loud I hear you.", "Okay, level hidden."),
 }
 
@@ -392,6 +400,51 @@ def denoise(audio: np.ndarray, noise: np.ndarray = None) -> tuple:
     return istft(spec * gain, len(audio)).astype(np.float32), source
 
 
+def lowcut(audio: np.ndarray, cutoff: float) -> np.ndarray:
+    """Low-cut (high-pass) filter: takes away the rumble, hum and boom below `cutoff` Hz that the
+    robot's head adds, which hold no words but are the loudest part of the recording - Whisper
+    then hears the vowels and consonants (300-4000 Hz) better. Same slope as a 2nd-order
+    Butterworth (12 dB per octave: -3 dB at the cutoff, -12 dB an octave below), but with no
+    phase shift (done on the whole recording's spectrum at once)."""
+    if cutoff <= 0 or len(audio) < 2:
+        return audio
+    spec = np.fft.rfft(audio)
+    f = np.fft.rfftfreq(len(audio), 1 / SAMPLE_RATE)
+    gain = 1 / np.sqrt(1 + (cutoff / np.maximum(f, 1e-3)) ** 4)
+    return np.fft.irfft(spec * gain, n=len(audio)).astype(np.float32)
+
+
+def clean_audio(audio: np.ndarray, noise: np.ndarray = None) -> np.ndarray:
+    """The recording as Whisper should hear it: noise filter, then low-cut. Saved as
+    last_recording_clean.wav when either one is on."""
+    if not len(audio):
+        return audio
+    if not args.no_denoise:
+        t0 = time.time()
+        audio, source = denoise(audio, noise)
+        print(f"  denoise: noise profile from {source}"
+              + (f" ({len(noise) / SAMPLE_RATE:.2f}s clip)" if source == "room" else "")
+              + f", {time.time() - t0:.2f}s")
+    audio = lowcut(audio, args.lowcut)
+    if args.save_dir and (not args.no_denoise or args.lowcut > 0):  # what Whisper actually hears
+        Path(args.save_dir, "last_recording_clean.wav").write_bytes(to_wav(audio, SAMPLE_RATE))
+    return audio
+
+
+def keep_prompt(result: dict):
+    """When Happy answered this recording, keep a copy of it as last_prompt.wav (and
+    last_prompt_clean.wav): the next noise that starts a recording overwrites last_recording.wav,
+    but these stay until Happy answers again."""
+    if not args.save_dir or not result.get("reply"):
+        return
+    for name in ("", "_clean"):
+        src = Path(args.save_dir, f"last_recording{name}.wav")
+        if name and args.no_denoise and args.lowcut <= 0:
+            continue   # no clean version was made for this recording; an old one may be lying there
+        if src.exists():
+            shutil.copyfile(src, Path(args.save_dir, f"last_prompt{name}.wav"))
+
+
 # ---------------------------------------------------------------- speech-to-text (Whisper)
 
 def transcribe(audio: np.ndarray) -> dict:
@@ -593,15 +646,7 @@ class Handler(BaseHTTPRequestHandler):
             noise, audio = audio[:noise_n], audio[noise_n:]
         if args.save_dir:  # keep the last recording so you can listen to what the mic heard
             Path(args.save_dir, "last_recording.wav").write_bytes(to_wav(audio, SAMPLE_RATE))
-        if not args.no_denoise and len(audio):
-            t0 = time.time()
-            audio, source = denoise(audio, noise)
-            print(f"  denoise: noise profile from {source}"
-                  + (f" ({len(noise) / SAMPLE_RATE:.2f}s clip)" if source == "room" else "")
-                  + f", {time.time() - t0:.2f}s")
-            if args.save_dir:  # what Whisper actually hears
-                Path(args.save_dir, "last_recording_clean.wav").write_bytes(to_wav(audio, SAMPLE_RATE))
-        return audio
+        return clean_audio(audio, noise)
 
     def _robot_settings(self) -> dict:
         """The settings the robot sent with this request (X-Happy-Settings); remembered for /chat."""
@@ -671,7 +716,9 @@ class Handler(BaseHTTPRequestHandler):
     def _stt(self):
         audio = self._read_audio()
         if audio is not None:
-            self._send_json(200, self._hear_and_answer(audio))
+            result = self._hear_and_answer(audio)
+            keep_prompt(result)
+            self._send_json(200, result)
 
     def _talk(self):
         audio = self._read_audio()
@@ -680,6 +727,7 @@ class Handler(BaseHTTPRequestHandler):
         need_name = self.headers.get("X-Happy-Wake") == "1" and bool(args.wake_words)
         # robot firmware without settings sends none: then don't offer Happy any settings
         result = self._hear_and_answer(audio, need_name, self._robot_settings())
+        keep_prompt(result)
         reply = result.get("reply") or ""
         if not reply and result.get("llm_error"):
             reply = "Sorry, my brain is not answering right now."
@@ -729,8 +777,8 @@ class Server(ThreadingHTTPServer):
 def main():
     global model, tts, args, personality
     p = argparse.ArgumentParser(description="Happy: Whisper + LM Studio + Kokoro server")
-    p.add_argument("--model", default="small",
-                   help="Whisper model: tiny, base, small, medium, large-v3, turbo (.en = English-only)")
+    p.add_argument("--model", default="large-v3-turbo",
+                   help="Whisper model: tiny, base, small, medium, large-v3, large-v3-turbo (= turbo; .en = English-only)")
     p.add_argument("--language", default="en", help="e.g. en, hu, de; 'auto' to detect")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
@@ -755,6 +803,9 @@ def main():
     p.add_argument("--denoise-strength", type=float, default=1.5,
                    help="how hard the noise filter works: 1 = remove the measured noise, "
                         "higher = more (cleaner but can dull the words), e.g. 1.0-2.5")
+    p.add_argument("--lowcut", type=float, default=200,
+                   help="low-cut filter before Whisper: takes away the boom below this many Hz "
+                        "(0 = off)")
     p.add_argument("--wake-words", default="happy",
                    help="comma-separated names Happy answers to in hands-free mode ('' = answer everything)")
     args = p.parse_args()

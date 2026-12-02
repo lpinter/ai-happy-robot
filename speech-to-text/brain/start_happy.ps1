@@ -8,7 +8,7 @@
 # Log file:      brain\logs\stt_server.log
 
 param(
-    [string]$WhisperModel = "small",
+    [string]$WhisperModel = "large-v3-turbo",
     [string]$Language     = "en",
     [int]   $Port         = 8000,
     [string]$SerialPort   = "COM3",   # robot's USB port (same as PORT in the Makefile)
@@ -83,6 +83,13 @@ if (-not (Test-Path $python)) {
     exit 1
 }
 $env:PYTHONIOENCODING = "utf-8"
+# Once the Kokoro voice is downloaded, don't ask huggingface.co for it again. On Happy's own
+# Wi-Fi network there is no internet, and those lookups stall the start-up for a long time.
+$kokoroCache = Join-Path $env:USERPROFILE ".cache\huggingface\hub\models--hexgrad--Kokoro-82M"
+if (Test-Path $kokoroCache) {
+    $env:HF_HUB_OFFLINE = "1"
+    Say "Kokoro voice found in the cache - Hugging Face offline mode (no internet needed)"
+}
 # -u = unbuffered, so lines appear in the log immediately.
 # cmd does the redirection so the log stays plain UTF-8 (PowerShell 5.1 would write UTF-16).
 cmd /c "`"$python`" -u stt_server.py --model $WhisperModel --language $Language --port $Port --save-dir `"$logDir`" >> `"$log`" 2>&1"

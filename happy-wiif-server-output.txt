@@ -1,0 +1,11 @@
+2026-12-01 19:15:39  Starting Happy brain
+2026-12-01 19:15:42  lms: Starting local model service...
+2026-12-01 19:15:51  lms: Success! Server is now running on port 1234
+2026-12-01 19:15:51  LM Studio is up
+2026-12-01 19:15:53  COM3 not present (robot unplugged?) - no serial monitor
+2026-12-01 19:15:53  Starting stt_server.py on port 8000 (Whisper 'large-v3-turbo', language 'en')
+
+
+Silence after 2.0 s - sending.
+Recorded 1.6 s, sending...
+HTTP error -1: connection refused
