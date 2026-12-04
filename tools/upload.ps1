@@ -1,12 +1,45 @@
 # Compile and upload a sketch. If a serial monitor is holding the port, stop it
 # first. After the upload, open a serial monitor window whenever the port is present.
-#   powershell -File tools/upload.ps1 -Port COM5 -Fqbn <fqbn> -Sketch <dir> [-Baud 115200]
+#   powershell -File tools/upload.ps1 -Port COM5 -Fqbn <fqbn> -Sketch <dir> [-Baud 115200] [-RobotDir <dir>]
+# -RobotDir: a robot's folder (speech-to-text/robots/<name>). Its secrets.h is used for the build,
+# through the include path, so nothing is copied or renamed; each robot gets its own build cache.
 param(
     [Parameter(Mandatory)][string]$Port,
     [Parameter(Mandatory)][string]$Fqbn,
     [Parameter(Mandatory)][string]$Sketch,
-    [int]$Baud = 115200
+    [int]$Baud = 115200,
+    [string]$RobotDir = ""
 )
+
+$buildArgs = @()
+if ($RobotDir) {
+    $robot = Split-Path $RobotDir -Leaf
+    $secrets = Join-Path $RobotDir "secrets.h"
+    if (-not (Test-Path $secrets)) {
+        Write-Host "No $secrets - copy $Sketch/secrets.example.h there and fill it in."
+        exit 1
+    }
+    if (Test-Path (Join-Path $Sketch "secrets.h")) {
+        Write-Host "$Sketch/secrets.h would be used instead of $secrets - move it into a robot's folder."
+        exit 1
+    }
+    # The robot's name in secrets.h must match its folder (no ROBOT_NAME = happy), or the PC
+    # would answer with another robot's personality and memory.
+    $m = Select-String -Path $secrets -Pattern '^\s*#define\s+ROBOT_NAME\s+"([^"]*)"' | Select-Object -First 1
+    $name = if ($m) { $m.Matches[0].Groups[1].Value } else { "happy" }
+    if ($name -ne $robot) {
+        Write-Host "$secrets says ROBOT_NAME `"$name`", but the folder is '$robot'. Add: #define ROBOT_NAME `"$robot`""
+        exit 1
+    }
+    $inc = (Resolve-Path $RobotDir).Path -replace '\\', '/'
+    if ($inc -match '\s') {   # quotes around it don't survive arduino-cli's build property
+        Write-Host "The robot folder's path must not contain spaces: $inc"
+        exit 1
+    }
+    $buildPath = Join-Path (Get-Location) "build/$robot"
+    $buildArgs = @('--build-property', "compiler.cpp.extra_flags=-I$inc", '--build-path', $buildPath)
+    Write-Host "Robot: $robot (secrets from $secrets)"
+}
 
 # Serial monitors: the Arduino IDE's (serial-monitor.exe, run by its arduino-cli daemon)
 # and any standalone "arduino-cli monitor" window.
@@ -21,7 +54,7 @@ if ($monitors) {
     Start-Sleep -Seconds 1
 }
 
-arduino-cli compile --fqbn $Fqbn --upload --port $Port $Sketch
+arduino-cli compile --fqbn $Fqbn @buildArgs --upload --port $Port $Sketch
 $result = $LASTEXITCODE
 
 # Wait for the board to reboot and its USB port to come back (up to ~10 s).

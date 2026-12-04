@@ -19,13 +19,22 @@ Endpoints:
                 (hands-free mode); otherwise the response is empty with X-Happy-Ignored: 1
                 request header X-Happy-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
                 current settings and their ranges
+                request header X-Happy-Robot: "furby" -> which robot is talking (none = happy)
   POST /stt   audio in -> JSON {"text": ..., "reply": ...}  (no speech, handy for debugging)
   POST /chat  {"text": "..."} -> JSON reply                  (tests LM Studio without a mic)
   POST /say   {"text": "..."} -> WAV file                    (tests the voice; add "chat": true to
                                                               have Happy answer the text first)
+              /chat and /say also take "robot": "furby" in the JSON
   GET  /health
   GET  /memory                                               (what Happy remembers long-term)
   GET  /settings                                             (the robot's settings, as last reported)
+              both take ?robot=furby
+
+Several robots: each one sends its name (X-Happy-Robot) and has its own folder, robots/<name>/,
+with its personality.md, memory.md and an optional robot.json (wake words, voice; see "robots"
+below), plus its own conversation and settings. Its recordings go to <save-dir>/<name>/.
+They share Whisper, Kokoro and the GPU: when two talk at once,
+the second waits a few seconds longer.
 
 Long-term memory: when Happy learns something worth keeping it adds [REMEMBER: ...] to its answer;
 the server strips the tag, appends the fact to memory.md, and puts memory.md into the system prompt
@@ -64,13 +73,20 @@ last_prompt.wav and last_prompt_clean.wav.
 Then a low-cut filter takes away the boom below 200 Hz (--lowcut HZ, 0 = off). Whisper gets no
 initial_prompt on purpose: on noise alone it tends to repeat the prompt, which would contain "Happy".
 
+From the internet: the robot can reach this server through a Cloudflare Tunnel (cloudflared on this
+PC forwards https://happy.<your-domain>/ to localhost:8000). Such requests (they carry Cf-Connecting-IP)
+must send X-Happy-Key with the secret in happy_key.txt (--key-file); without that file they're all
+refused. GET /health stays open for testing. Requests from the home network need no key.
+
 No ffmpeg needed. LM Studio's server must be running (`lms server start`).
 
 Run:   py stt_server.py --model large-v3-turbo --language en
 """
 
 import argparse
+import hmac
 import io
+import ipaddress
 import json
 import re
 import shutil
@@ -94,18 +110,97 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 SAMPLE_RATE = 16000  # Whisper input rate, and the rate we send to the ESP32 speaker
 TTS_RATE = 24000     # Kokoro's output rate
-DEFAULT_PERSONALITY = Path(__file__).resolve().parents[2] / "examples" / "personality.md"
+BRAIN_DIR = Path(__file__).resolve().parent
+DEFAULT_ROBOTS_DIR = BRAIN_DIR.parent / "robots"   # speech-to-text/robots/<name>/
 
 model = None
 model_lock = Lock()  # one transcription at a time on the GPU
-tts = None
+tts = None           # Kokoro pipelines by language code (a voice's first letter); None = --no-tts
 tts_lock = Lock()
 args = None
-personality = ""
-history = []         # recent turns so Happy remembers the conversation
-history_lock = Lock()
-memory_lock = Lock()  # long-term memory file (memory.md)
-DEFAULT_MEMORY = Path(__file__).resolve().parent / "memory.md"
+# The secret the robot sends (X-Happy-Key) when it talks to the PC through the Cloudflare Tunnel.
+DEFAULT_KEY_FILE = BRAIN_DIR / "happy_key.txt"
+happy_key = ""
+
+# ---------------------------------------------------------------- robots
+# Several robots can use this server at once. Each one sends its name in X-Happy-Robot (none = "happy")
+# and has its own folder, robots/<name>/:
+#   personality.md  its character (without it: a plain built-in one)
+#   memory.md       its long-term memory (made when it first learns something)
+#   robot.json      optional: {"wake_words": ["furby", "furbie"], "voice": "am_puck", "speed": 1.1,
+#                   "title": "Furby"}  (wake_words default: its name; [] = answer everything)
+#   secrets.h       the firmware's Wi-Fi and server settings for this robot (make upload <name>)
+# Its conversation and settings are kept apart from the other robots' too.
+DEFAULT_ROBOT = "happy"
+ROBOT_NAME = re.compile(r"[a-z0-9_-]{1,32}")
+robots = {}          # name -> Robot, made on the first request from each robot
+robots_lock = Lock()
+
+
+class Robot:
+    def __init__(self, name: str):
+        self.name = name
+        self.folder = Path(args.robots_dir, name)
+        cfg_file = self.folder / "robot.json"
+        try:
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            cfg = {}
+        except (OSError, ValueError) as e:
+            print(f"Robot '{name}': can't read {cfg_file} ({e}), using the defaults")
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        self.title = cfg.get("title") or name.capitalize()   # "Happy", "Furby": what people call it
+        self.personality_file = str(self.folder / "personality.md")
+        self.memory = "" if args.no_memory else str(self.folder / "memory.md")
+        words = cfg.get("wake_words", [name])
+        if isinstance(words, str):
+            words = words.split(",")          # "furby, furbie" works too
+        self.wake_words = {w.strip().lower() for w in words if w.strip()}
+        self.voice = cfg.get("voice", args.voice)
+        self.speed = float(cfg.get("speed", args.speed))
+        # last_recording.wav etc.: <save-dir>/<name>/ (None = not saved)
+        self.recordings = Path(args.save_dir, name) if args.save_dir else None
+        if self.recordings:
+            self.recordings.mkdir(parents=True, exist_ok=True)
+        self.history = []                 # recent turns, so it remembers the conversation
+        self.history_lock = Lock()
+        self.memory_lock = Lock()         # its long-term memory file
+        self.settings = {}                # its latest settings report: name -> (value, low, high)
+        try:
+            self.personality = Path(self.personality_file).read_text(encoding="utf-8")
+            found = "personality"
+        except OSError:
+            self.personality = (f"You are {self.title}, a small friendly desk robot. "
+                                "Answer in one or two short sentences.")
+            found = "built-in personality (file not found)"
+        print(f"Robot '{name}': {found} {self.personality_file}, wake words "
+              f"{', '.join(sorted(self.wake_words)) or '(none: answers everything)'}, voice {self.voice}, "
+              f"memory {self.memory or 'off'}")
+
+
+def get_robot(name: str):
+    """The robot with this name (made on first use), or None if the name isn't allowed."""
+    name = (name or DEFAULT_ROBOT).strip().lower()
+    if not ROBOT_NAME.fullmatch(name):
+        return None
+    with robots_lock:
+        if name not in robots:
+            robots[name] = Robot(name)
+        return robots[name]
+
+
+def from_internet(handler) -> bool:
+    """True if the request came from outside the home network: through the Cloudflare Tunnel
+    (cloudflared adds Cf-Connecting-IP and connects from this PC), or from a public address."""
+    if handler.headers.get("Cf-Connecting-IP"):
+        return True
+    try:
+        ip = ipaddress.ip_address(handler.client_address[0])
+    except ValueError:
+        return True
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local)
 
 MEMORY_RULES = """
 
@@ -135,13 +230,13 @@ This tag is the one exception to the rule about special symbols: it is removed b
 Never mention the tag, and only move your head when asked.
 
 Example:
-Person: Happy, turn your head left and right.
+Person: {name}, turn your head left and right.
 You: Sure, watch this! Did you see me look around?
 [HEAD: left, right, center]
-Person: Happy, look up and down.
+Person: {name}, look up and down.
 You: Up to the sky, down to the desk! What should I look at next?
 [HEAD: up, down, center]
-Person: Happy, tilt your head left and right.
+Person: {name}, tilt your head left and right.
 You: Like a curious puppy! Do I look cute?
 [HEAD: tilt left, tilt right, center]"""
 
@@ -266,9 +361,6 @@ def head_moves_from_request(text: str) -> list:
 
 
 # ---------------------------------------------------------------- settings (kept on the robot)
-
-robot_settings = {}   # the robot's latest report: name -> (value, low, high)
-
 
 def parse_robot_settings(header: str) -> dict:
     """ "volume=70/0-100,pause=3/0.3-5" -> {"volume": (70.0, 0.0, 100.0), "pause": (3.0, 0.3, 5.0)}"""
@@ -431,9 +523,9 @@ def lowcut(audio: np.ndarray, cutoff: float) -> np.ndarray:
     return np.fft.irfft(spec * gain, n=len(audio)).astype(np.float32)
 
 
-def clean_audio(audio: np.ndarray, noise: np.ndarray = None) -> np.ndarray:
+def clean_audio(audio: np.ndarray, noise: np.ndarray = None, folder: Path = None) -> np.ndarray:
     """The recording as Whisper should hear it: noise filter, then low-cut. Saved as
-    last_recording_clean.wav when either one is on."""
+    folder/last_recording_clean.wav when either one is on."""
     if not len(audio):
         return audio
     if not args.no_denoise:
@@ -443,23 +535,23 @@ def clean_audio(audio: np.ndarray, noise: np.ndarray = None) -> np.ndarray:
               + (f" ({len(noise) / SAMPLE_RATE:.2f}s clip)" if source == "room" else "")
               + f", {time.time() - t0:.2f}s")
     audio = lowcut(audio, args.lowcut)
-    if args.save_dir and (not args.no_denoise or args.lowcut > 0):  # what Whisper actually hears
-        Path(args.save_dir, "last_recording_clean.wav").write_bytes(to_wav(audio, SAMPLE_RATE))
+    if folder and (not args.no_denoise or args.lowcut > 0):  # what Whisper actually hears
+        Path(folder, "last_recording_clean.wav").write_bytes(to_wav(audio, SAMPLE_RATE))
     return audio
 
 
-def keep_prompt(result: dict):
-    """When Happy answered this recording, keep a copy of it as last_prompt.wav (and
+def keep_prompt(result: dict, folder: Path = None):
+    """When the robot answered this recording, keep a copy of it as last_prompt.wav (and
     last_prompt_clean.wav): the next noise that starts a recording overwrites last_recording.wav,
-    but these stay until Happy answers again."""
-    if not args.save_dir or not result.get("reply"):
+    but these stay until it answers again. folder: the robot's recordings folder (None = off)."""
+    if not folder or not result.get("reply"):
         return
     for name in ("", "_clean"):
-        src = Path(args.save_dir, f"last_recording{name}.wav")
+        src = Path(folder, f"last_recording{name}.wav")
         if name and args.no_denoise and args.lowcut <= 0:
             continue   # no clean version was made for this recording; an old one may be lying there
         if src.exists():
-            shutil.copyfile(src, Path(args.save_dir, f"last_prompt{name}.wav"))
+            shutil.copyfile(src, Path(folder, f"last_prompt{name}.wav"))
 
 
 # ---------------------------------------------------------------- speech-to-text (Whisper)
@@ -481,37 +573,38 @@ def transcribe(audio: np.ndarray) -> dict:
     }
 
 
-def heard_name(text: str) -> bool:
-    """True if Whisper's text contains one of the wake words (e.g. "Hey Happy, ...")."""
-    return any(w in args.wake_words for w in re.findall(r"[a-z]+", text.lower()))
+def heard_name(robot: Robot, text: str) -> bool:
+    """True if Whisper's text contains one of the robot's wake words (e.g. "Hey Happy, ...")."""
+    return any(w in robot.wake_words for w in re.findall(r"[a-z]+", text.lower()))
 
 
 # ---------------------------------------------------------------- long-term memory
 
-def read_memories() -> list:
-    """The "- fact" lines of memory.md. Read on every request, so hand edits apply at once."""
-    if not args.memory:
+def read_memories(robot: Robot) -> list:
+    """The "- fact" lines of the robot's memory file. Read on every request, so hand edits apply at once."""
+    if not robot.memory:
         return []
     try:
-        lines = Path(args.memory).read_text(encoding="utf-8").splitlines()
+        lines = Path(robot.memory).read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
     return [l.strip()[2:].strip() for l in lines if l.strip().startswith("- ")]
 
 
-def remember(facts: list) -> list:
-    """Append new facts to memory.md (skips exact duplicates). Returns what was saved."""
-    if not args.memory:
+def remember(robot: Robot, facts: list) -> list:
+    """Append new facts to the robot's memory file (skips exact duplicates). Returns what was saved."""
+    if not robot.memory:
         return []
     saved = []
-    with memory_lock:
-        known = {m.lower() for m in read_memories()}
-        path = Path(args.memory)
+    with robot.memory_lock:
+        known = {m.lower() for m in read_memories(robot)}
+        path = Path(robot.memory)
         new_file = not path.exists()
+        path.parent.mkdir(parents=True, exist_ok=True)   # a robot without a folder yet
         with path.open("a", encoding="utf-8") as f:
             if new_file:
-                f.write("# What Happy remembers\n\nOne fact per line, starting with \"- \". "
-                        "Edit or delete lines freely; Happy reads this file on every answer.\n\n")
+                f.write(f"# What {robot.title} remembers\n\nOne fact per line, starting with \"- \". "
+                        f"Edit or delete lines freely; {robot.title} reads this file on every answer.\n\n")
             for fact in facts:
                 fact = " ".join(fact.split())
                 if fact and fact.lower() not in known:
@@ -521,27 +614,29 @@ def remember(facts: list) -> list:
     return saved
 
 
-def system_prompt(settings: dict = None) -> str:
-    prompt = personality + ("" if args.no_head else HEAD_RULES)
+def system_prompt(robot: Robot, settings: dict = None) -> str:
+    prompt = robot.personality + ("" if args.no_head else HEAD_RULES.format(name=robot.title))
     if settings and not args.no_settings:
         listed = "\n".join(f"- {k} = {num(v)} ({num(lo)}-{num(hi)}): {SETTING_HELP.get(k, '')}".rstrip(": ")
                            for k, (v, lo, hi) in settings.items())
         prompt += SETTINGS_RULES.format(settings=listed)
-    if not args.memory:
+    if not robot.memory:
         return prompt
-    memories = read_memories()
+    memories = read_memories(robot)
     listed = "\n".join(f"- {m}" for m in memories) if memories else "(nothing yet)"
     return prompt + MEMORY_RULES.format(memories=listed)
 
 
 # ---------------------------------------------------------------- the brain (LM Studio)
 
-def ask_llm(text: str, settings: dict = None) -> dict:
-    """Send what the person said to Gemma in LM Studio (OpenAI-compatible API).
-    settings: the robot's current settings (name -> (value, low, high)), so Happy can change them."""
-    settings = settings if settings is not None else robot_settings
-    with history_lock:
-        messages = [{"role": "system", "content": system_prompt(settings)}] + history + \
+def ask_llm(robot: Robot, text: str, settings: dict = None) -> dict:
+    """Send what the person said to Gemma in LM Studio (OpenAI-compatible API), with the robot's
+    personality, memory and conversation so far.
+    settings: the robot's current settings (name -> (value, low, high)), so it can change them;
+    None = the ones it reported last."""
+    settings = settings if settings is not None else robot.settings
+    with robot.history_lock:
+        messages = [{"role": "system", "content": system_prompt(robot, settings)}] + robot.history + \
                    [{"role": "user", "content": text}]
     payload = {
         "model": args.lm_model,
@@ -569,15 +664,15 @@ def ask_llm(text: str, settings: dict = None) -> dict:
         moves = head_moves_from_request(text)
         if moves:
             print("  (no [HEAD] tag from the model; using the moves from what you said)")
-    saved = remember(facts)
+    saved = remember(robot, facts)
 
     # the history keeps the head tag, so the model sees itself using it (and keeps doing so)
     remembered_reply = reply + (f"\n[HEAD: {', '.join(moves)}]" if moves else "") \
                               + (f"\n[SET: {', '.join(changes)}]" if changes else "")
-    with history_lock:
-        history.extend([{"role": "user", "content": text},
-                        {"role": "assistant", "content": remembered_reply}])
-        del history[:-2 * args.history]   # keep the last N exchanges
+    with robot.history_lock:
+        robot.history.extend([{"role": "user", "content": text},
+                              {"role": "assistant", "content": remembered_reply}])
+        del robot.history[:-2 * args.history]   # keep the last N exchanges
     result = {"reply": reply, "seconds_llm": round(time.time() - t0, 2)}
     if moves:
         result["head"] = moves
@@ -594,12 +689,32 @@ def ask_llm(text: str, settings: dict = None) -> dict:
 
 # ---------------------------------------------------------------- text-to-speech (Kokoro)
 
-def speak(text: str, rate: int = SAMPLE_RATE) -> np.ndarray:
+def tts_pipeline(voice: str):
+    """Kokoro for this voice's language (its first letter: a = American, b = British, ...).
+    Loaded on first use; call with tts_lock held."""
+    lang = voice[0]
+    if lang not in tts:
+        from kokoro import KPipeline   # imported here so --no-tts works without Kokoro installed
+        print(f"Loading Kokoro for voice '{voice}' ...")
+        tts[lang] = KPipeline(lang_code=lang, repo_id="hexgrad/Kokoro-82M")
+    return tts[lang]
+
+
+def speak(text: str, rate: int = SAMPLE_RATE, voice: str = None, speed: float = None) -> np.ndarray:
     """Turn text into speech. Returns float audio at `rate` Hz, normalised to ~90% volume."""
     if not text or tts is None:
         return np.zeros(0, dtype=np.float32)
+    voice = voice or args.voice
     with tts_lock:
-        parts = [a.numpy() for _, _, a in tts(text, voice=args.voice, speed=args.speed)]
+        try:
+            parts = [a.numpy() for _, _, a in tts_pipeline(voice)(text, voice=voice, speed=speed or args.speed)]
+        except Exception as e:
+            if voice == args.voice:
+                raise
+            # e.g. a voice in robot.json that isn't downloaded and there's no internet: speak anyway
+            print(f"  voice '{voice}' failed ({type(e).__name__}: {e}); using '{args.voice}'")
+            parts = [a.numpy() for _, _, a in tts_pipeline(args.voice)(text, voice=args.voice,
+                                                                       speed=speed or args.speed)]
     if not parts:
         return np.zeros(0, dtype=np.float32)
     audio = np.concatenate(parts).astype(np.float32)
@@ -640,7 +755,7 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
-    def _read_audio(self):
+    def _read_audio(self, robot: Robot):
         """Returns float audio at 16 kHz, or sends an error and returns None."""
         data = self._read_body()
         if not data:
@@ -661,19 +776,27 @@ class Handler(BaseHTTPRequestHandler):
             noise_n = 0
         if not is_wav and 0 < noise_n < len(audio):
             noise, audio = audio[:noise_n], audio[noise_n:]
-        if args.save_dir:  # keep the last recording so you can listen to what the mic heard
-            Path(args.save_dir, "last_recording.wav").write_bytes(to_wav(audio, SAMPLE_RATE))
-        return clean_audio(audio, noise)
+        if robot.recordings:  # keep the last recording so you can listen to what the mic heard
+            Path(robot.recordings, "last_recording.wav").write_bytes(to_wav(audio, SAMPLE_RATE))
+        return clean_audio(audio, noise, robot.recordings)
 
-    def _robot_settings(self) -> dict:
+    def _robot(self, name: str = None):
+        """The robot this request is for: `name`, else the X-Happy-Robot header, else Happy.
+        Sends an error and returns None for a name that isn't allowed."""
+        robot = get_robot(name or self.headers.get("X-Happy-Robot"))
+        if robot is None:
+            self._send_json(400, {"error": "robot name: 1-32 of a-z, 0-9, - and _"})
+        return robot
+
+    def _robot_settings(self, robot: Robot) -> dict:
         """The settings the robot sent with this request (X-Happy-Settings); remembered for /chat."""
-        global robot_settings
         found = parse_robot_settings(self.headers.get("X-Happy-Settings"))
         if found:
-            robot_settings = found
+            robot.settings = found
         return found
 
-    def _hear_and_answer(self, audio: np.ndarray, need_name: bool = False, settings: dict = None) -> dict:
+    def _hear_and_answer(self, robot: Robot, audio: np.ndarray, need_name: bool = False,
+                         settings: dict = None) -> dict:
         """Whisper + LM Studio. Prints the conversation to the console/log.
         need_name: hands-free recording, only answer if the wake word was heard.
         settings: the robot's current settings, or None for the last ones it reported."""
@@ -682,53 +805,83 @@ class Handler(BaseHTTPRequestHandler):
         peak = float(np.max(np.abs(audio)))
         result = transcribe(audio)
         result["peak"] = round(peak, 3)
-        print(f"[{self.client_address[0]}] {result['seconds_audio']}s audio, peak {peak:.3f}, "
+        who = self.headers.get("Cf-Connecting-IP") or self.client_address[0]
+        print(f"[{robot.name} {who}] {result['seconds_audio']}s audio, peak {peak:.3f}, "
               f"stt {result['seconds_stt']}s")
         print(f"  you    : {result['text']}")
-        if need_name and result["text"] and not heard_name(result["text"]):
+        me = f"  {robot.name:<7}:"   # "  happy  :", "  furby  :"
+        if need_name and result["text"] and not heard_name(robot, result["text"]):
             result["ignored"] = True
             print("  (ignored: no wake word)")
             return result
         if result["text"] and CLEAR_DISPLAY.search(result["text"]):
             # a fixed command, no AI needed: the robot hides everything and shows its plain face
             result.update(reply=CLEAR_DISPLAY_REPLY, show="clear")
-            print(f"  happy  : {CLEAR_DISPLAY_REPLY}  (display: clear)")
+            print(f"{me} {CLEAR_DISPLAY_REPLY}  (display: clear)")
             return result
         bars = bar_display_command(result["text"])
         if bars:
             # a fixed command, no AI needed: the robot shows or hides its signal / level bars
             show, reply = bars
             result.update(reply=reply, show=show)
-            print(f"  happy  : {reply}  (display: {show})")
+            print(f"{me} {reply}  (display: {show})")
             return result
         if result["text"] and SHOW_SETTINGS.search(result["text"]):
             # a fixed command, no AI needed: the robot draws its settings instead of the face
             result.update(reply=SHOW_SETTINGS_REPLY, show="settings")
-            print(f"  happy  : {SHOW_SETTINGS_REPLY}  (settings on the display)")
+            print(f"{me} {SHOW_SETTINGS_REPLY}  (settings on the display)")
             return result
         if result["text"] and not args.no_llm:
-            result.update(ask_llm(result["text"], settings))
-            print(f"  happy  : {result.get('reply') or result.get('llm_error')}")
+            result.update(ask_llm(robot, result["text"], settings))
+            print(f"{me} {result.get('reply') or result.get('llm_error')}")
         return result
+
+    def _allowed(self) -> bool:
+        """Requests from the home network are always fine. From the internet (the Cloudflare Tunnel)
+        they need X-Happy-Key = happy_key.txt; without a key file they're all refused."""
+        if not from_internet(self):
+            return True
+        sent = (self.headers.get("X-Happy-Key") or "").encode("utf-8")
+        if happy_key and hmac.compare_digest(sent, happy_key.encode("utf-8")):
+            return True
+        who = self.headers.get("Cf-Connecting-IP") or self.client_address[0]
+        print(f"[{who}] refused {self.command} {self.path}: "
+              + ("wrong or missing X-Happy-Key" if happy_key else f"no key file ({args.key_file})"))
+        self._send_json(403, {"error": "forbidden"})
+        return False
 
     # --- routes ---
 
     def do_GET(self):
-        if self.path == "/health":
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
+        # /health stays open, so you can test the tunnel from a browser; it shows no private data
+        if url.path != "/health" and not self._allowed():
+            return
+        if url.path == "/health":
             self._send_json(200, {"ok": True, "model": args.model,
                                   "cuda": torch.cuda.is_available(),
                                   "llm": None if args.no_llm else args.lm_model,
-                                  "voice": None if tts is None else args.voice})
-        elif self.path == "/memory":
-            self._send_json(200, {"file": args.memory or None, "memories": read_memories()})
-        elif self.path == "/settings":
-            self._send_json(200, {"settings": {k: {"value": v, "min": lo, "max": hi}
-                                               for k, (v, lo, hi) in robot_settings.items()},
-                                  "note": "as the robot last reported them; it sends them with every recording"})
+                                  "voice": None if tts is None else args.voice,
+                                  "robots": sorted(robots)})
+            return
+        if url.path not in ("/memory", "/settings"):
+            return self._send_json(404, {"error": "not found"})
+        robot = self._robot((query.get("robot") or [None])[0])   # e.g. /memory?robot=furby
+        if robot is None:
+            return
+        if url.path == "/memory":
+            self._send_json(200, {"robot": robot.name, "file": robot.memory or None,
+                                  "memories": read_memories(robot)})
         else:
-            self._send_json(404, {"error": "not found"})
+            self._send_json(200, {"robot": robot.name,
+                                  "settings": {k: {"value": v, "min": lo, "max": hi}
+                                               for k, (v, lo, hi) in robot.settings.items()},
+                                  "note": "as the robot last reported them; it sends them with every recording"})
 
     def do_POST(self):
+        if not self._allowed():
+            return
         routes = {"/talk": self._talk, "/stt": self._stt, "/chat": self._chat, "/say": self._say}
         route = routes.get(self.path)
         if route:
@@ -736,25 +889,27 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "use POST /talk, /stt, /chat or /say"})
 
     def _stt(self):
-        audio = self._read_audio()
+        robot = self._robot()
+        audio = robot and self._read_audio(robot)
         if audio is not None:
-            result = self._hear_and_answer(audio)
-            keep_prompt(result)
+            result = self._hear_and_answer(robot, audio)
+            keep_prompt(result, robot.recordings)
             self._send_json(200, result)
 
     def _talk(self):
-        audio = self._read_audio()
+        robot = self._robot()
+        audio = robot and self._read_audio(robot)
         if audio is None:
             return
-        need_name = self.headers.get("X-Happy-Wake") == "1" and bool(args.wake_words)
-        # robot firmware without settings sends none: then don't offer Happy any settings
-        result = self._hear_and_answer(audio, need_name, self._robot_settings())
-        keep_prompt(result)
+        need_name = self.headers.get("X-Happy-Wake") == "1" and bool(robot.wake_words)
+        # robot firmware without settings sends none: then don't offer the AI any settings
+        result = self._hear_and_answer(robot, audio, need_name, self._robot_settings(robot))
+        keep_prompt(result, robot.recordings)
         reply = result.get("reply") or ""
         if not reply and result.get("llm_error"):
             reply = "Sorry, my brain is not answering right now."
         t0 = time.time()
-        speech = speak(reply)
+        speech = speak(reply, voice=robot.voice, speed=robot.speed)
         if len(speech):
             print(f"  voice  : {len(speech) / SAMPLE_RATE:.1f}s of speech in {time.time() - t0:.2f}s")
         q = lambda s: urllib.parse.quote(s or "", safe=" ,.!?'")
@@ -767,11 +922,16 @@ class Handler(BaseHTTPRequestHandler):
                     "X-Happy-Ignored": "1" if result.get("ignored") else "0"})
 
     def _chat(self):
-        text = (self._read_json().get("text") or "").strip()
+        req = self._read_json()   # {"text": "...", "robot": "furby"} (no robot = Happy)
+        text = (req.get("text") or "").strip()
         if not text:
             return self._send_json(400, {"error": 'send JSON like {"text": "hello"}'})
-        result = {"text": text, **ask_llm(text)}
-        print(f"  you    : {text}\n  happy  : {result.get('reply') or result.get('llm_error')}")
+        robot = self._robot(req.get("robot"))
+        if robot is None:
+            return
+        result = {"robot": robot.name, "text": text, **ask_llm(robot, text)}
+        print(f"[{robot.name}] chat\n  you    : {text}\n  {robot.name:<7}: "
+              f"{result.get('reply') or result.get('llm_error')}")
         self._send_json(200, result)
 
     def _say(self):
@@ -781,10 +941,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(400, {"error": 'send JSON like {"text": "hello"}'})
         if tts is None:
             return self._send_json(503, {"error": "text-to-speech is off (--no-tts)"})
+        robot = self._robot(req.get("robot"))
+        if robot is None:
+            return
         if req.get("chat"):
-            text = ask_llm(text).get("reply") or "Sorry, my brain is not answering right now."
-        print(f"  say    : {text}")
-        self._send(200, to_wav(speak(text, TTS_RATE), TTS_RATE), "audio/wav")
+            text = ask_llm(robot, text).get("reply") or "Sorry, my brain is not answering right now."
+        print(f"[{robot.name}] say    : {text}")
+        self._send(200, to_wav(speak(text, TTS_RATE, robot.voice, robot.speed), TTS_RATE), "audio/wav")
 
     def log_message(self, fmt, *a):  # keep the console quiet; we print our own lines
         pass
@@ -797,28 +960,30 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    global model, tts, args, personality
+    global model, tts, args, happy_key
     p = argparse.ArgumentParser(description="Happy: Whisper + LM Studio + Kokoro server")
     p.add_argument("--model", default="large-v3-turbo",
                    help="Whisper model: tiny, base, small, medium, large-v3, large-v3-turbo (= turbo; .en = English-only)")
     p.add_argument("--language", default="en", help="e.g. en, hu, de; 'auto' to detect")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
-    p.add_argument("--save-dir", default=".", help="where to write last_recording.wav ('' to disable)")
+    p.add_argument("--save-dir", default=".",
+                   help="where to write last_recording.wav, in a folder per robot ('' to disable)")
     p.add_argument("--lm-url", default="http://localhost:1234/v1/chat/completions")
     p.add_argument("--lm-model", default="google/gemma-4-26b-a4b-qat",
                    help="model id from: curl.exe http://localhost:1234/v1/models")
-    p.add_argument("--personality", default=str(DEFAULT_PERSONALITY))
-    p.add_argument("--history", type=int, default=6, help="how many past exchanges Happy remembers")
-    p.add_argument("--memory", default=str(DEFAULT_MEMORY),
-                   help="long-term memory file ('' to disable)")
+    p.add_argument("--robots-dir", default=str(DEFAULT_ROBOTS_DIR),
+                   help="one folder per robot: personality.md, memory.md, robot.json, secrets.h")
+    p.add_argument("--history", type=int, default=6, help="how many past exchanges each robot remembers")
+    p.add_argument("--no-memory", action="store_true", help="no long-term memory (memory.md) for any robot")
     p.add_argument("--no-llm", action="store_true", help="speech-to-text only, skip LM Studio")
     p.add_argument("--no-head", action="store_true", help="don't tell Happy it can turn its head")
     p.add_argument("--no-settings", action="store_true",
                    help="don't let Happy change the robot's settings (volume, pause, ...) by voice")
     p.add_argument("--voice", default="af_heart",
-                   help="Kokoro voice, e.g. af_heart, af_bella, am_michael, bm_george, am_puck")
-    p.add_argument("--speed", type=float, default=1.0, help="speaking speed, e.g. 0.9 or 1.2")
+                   help="Kokoro voice, e.g. af_heart, af_bella, am_michael, bm_george, am_puck "
+                        "(a robot's robot.json can choose another)")
+    p.add_argument("--speed", type=float, default=1.0, help="speaking speed, e.g. 0.9 or 1.2 (robot.json too)")
     p.add_argument("--no-tts", action="store_true", help="don't load Kokoro (no /talk speech, no /say)")
     p.add_argument("--no-denoise", action="store_true",
                    help="send the recording to Whisper as it is, without the noise filter")
@@ -828,34 +993,39 @@ def main():
     p.add_argument("--lowcut", type=float, default=200,
                    help="low-cut filter before Whisper: takes away the boom below this many Hz "
                         "(0 = off)")
-    p.add_argument("--wake-words", default="happy",
-                   help="comma-separated names Happy answers to in hands-free mode ('' = answer everything)")
+    p.add_argument("--key-file", default=str(DEFAULT_KEY_FILE),
+                   help="secret the robot must send (X-Happy-Key) on requests from the internet "
+                        "(Cloudflare Tunnel); without this file those requests are refused")
     args = p.parse_args()
-    args.wake_words = {w.strip().lower() for w in args.wake_words.split(",") if w.strip()}
+    try:
+        happy_key = Path(args.key_file).read_text(encoding="utf-8").strip()
+    except OSError:
+        happy_key = ""
+    print(f"Internet requests: {'need the key in ' + args.key_file if happy_key else 'refused (no key file)'}")
     if args.language == "auto":
         args.language = None
 
-    try:
-        personality = Path(args.personality).read_text(encoding="utf-8")
-        print(f"Personality: {args.personality}")
-    except OSError:
-        personality = "You are Happy, a small friendly desk robot. Answer in one or two short sentences."
-        print(f"Personality file not found ({args.personality}), using a built-in default.")
+    # every robot with a folder, loaded now so the log shows them all (others are added when they talk)
+    found = sorted(d.name for d in Path(args.robots_dir).glob("*/") if d.is_dir())
+    print(f"Robots folder: {args.robots_dir}")
+    for name in [DEFAULT_ROBOT, *found]:
+        if get_robot(name) is None:
+            print(f"  (folder '{name}' skipped: robot names use a-z, 0-9, - and _)")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Loading Whisper '{args.model}' on {device} ...")
     model = whisper.load_model(args.model, device=device)
 
     if not args.no_tts:
-        from kokoro import KPipeline   # imported here so --no-tts works without Kokoro installed
-        print(f"Loading Kokoro voice '{args.voice}' ...")
-        tts = KPipeline(lang_code=args.voice[0], repo_id="hexgrad/Kokoro-82M")
-        speak("Hello.")                # warm-up, so the first real answer isn't slow
+        tts = {}
+        for robot in robots.values():
+            speak("Hello.", voice=robot.voice)   # loads Kokoro and warms it up, so the first answer isn't slow
 
     if not args.no_llm:
         print(f"LLM: {args.lm_model} at {args.lm_url}")
-        if args.memory:
-            print(f"Memory: {args.memory} ({len(read_memories())} facts)")
+        for robot in robots.values():
+            if robot.memory:
+                print(f"Memory of {robot.name}: {robot.memory} ({len(read_memories(robot))} facts)")
     try:
         server = Server((args.host, args.port), Handler)
     except OSError as e:

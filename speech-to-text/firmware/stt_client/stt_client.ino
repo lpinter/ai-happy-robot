@@ -8,6 +8,9 @@
 // the PC's stt_server.py /talk. The PC runs Whisper -> Gemma -> Kokoro and sends
 // back Happy's spoken answer, which plays on the MAX98357A (same pins as amp_test).
 // What you said and Happy's answer are also printed on the Serial Monitor (115200).
+// Away from home: when the home Wi-Fi isn't in range, Happy joins a second network (WIFI2_SSID, e.g.
+// a phone hotspot) and reaches the home PC over the internet at STT_URL_REMOTE (HTTPS, through a
+// Cloudflare Tunnel), sending the secret HAPPY_KEY with every request.
 // No router? After ROUTER_WAIT_MS Happy starts its own Wi-Fi network (AP_SSID). Join it from
 // the PC and Happy talks to that PC directly; everything runs on the PC, so no internet is needed.
 // The 1.5" SSD1351 OLED (same pins and driver code as firmware/tests/oled_face) shows Happy's
@@ -54,15 +57,21 @@
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
+#include <NetworkClientSecure.h>
 #include <ESP_I2S.h>
 #include <SPI.h>
 #include <esp_system.h>
 #include <Preferences.h>
 #include <algorithm>
 
-// Wi-Fi name/password and server URL live in secrets.h (gitignored).
-// First time: copy secrets.example.h to secrets.h and fill in your values.
+// Wi-Fi name/password and server URL live in secrets.h (gitignored), one per robot:
+// speech-to-text/robots/<name>/secrets.h. `make upload <name>` adds that folder to the include path.
+// First time: copy secrets.example.h there and fill in your values.
+#if __has_include("secrets.h")
 #include "secrets.h"
+#else
+#error "No secrets.h: upload with 'make upload happy' (or another robot's folder name). In the Arduino IDE, copy robots/<name>/secrets.h next to this sketch first."
+#endif
 
 // Happy's own Wi-Fi network, used when the router can't be reached (see startAccessPoint).
 // Set these in secrets.h to change them. The password needs at least 8 characters.
@@ -71,6 +80,24 @@
 #endif
 #ifndef AP_PASS
 #define AP_PASS "happy1234"
+#endif
+// Which robot this is. The PC gives every robot its own personality, wake word, memory and
+// conversation, chosen by this name (lowercase a-z, 0-9, - or _). It's also the robot's name on the network.
+#ifndef ROBOT_NAME
+#define ROBOT_NAME "happy"
+#endif
+// Away from home (see secrets.example.h): a second Wi-Fi network and the PC's internet address.
+#ifndef WIFI2_SSID
+#define WIFI2_SSID ""
+#endif
+#ifndef WIFI2_PASS
+#define WIFI2_PASS ""
+#endif
+#ifndef STT_URL_REMOTE
+#define STT_URL_REMOTE ""
+#endif
+#ifndef HAPPY_KEY
+#define HAPPY_KEY ""
 #endif
 const unsigned long ROUTER_WAIT_MS = 20000;   // how long to try the router before making Happy's own network
 
@@ -1196,9 +1223,16 @@ void urlHostSpan(const String& url, int& hostStart, int& hostEnd) {
 // mDNS. Cleared when a request fails, so a PC that got a new address is looked up again.
 IPAddress serverIp;
 
+// The Wi-Fi network Happy is on (or trying): the home one, or WIFI2_SSID away from home.
+const char* wifiSsid = WIFI_SSID;
+const char* wifiPass = WIFI_PASS;
+bool awayFromHome() { return strlen(WIFI2_SSID) > 0 && strcmp(wifiSsid, WIFI2_SSID) == 0; }
+
 // The address to send recordings to: STT_URL as it is; with a .local name, the address the
-// name stands for; in access point mode, the PC that joined Happy's network.
+// name stands for; in access point mode, the PC that joined Happy's network; away from home
+// (on WIFI2_SSID), STT_URL_REMOTE.
 String serverUrl() {
+  if (!apMode && awayFromHome() && strlen(STT_URL_REMOTE) > 0) return STT_URL_REMOTE;
   String url = STT_URL;
   int hostStart, hostEnd;
   urlHostSpan(url, hostStart, hostEnd);
@@ -1210,7 +1244,7 @@ String serverUrl() {
     if (!host.endsWith(".local")) return url;
     if (serverIp == IPAddress()) {
       static bool mdnsStarted = false;
-      if (!mdnsStarted) mdnsStarted = MDNS.begin("happy");
+      if (!mdnsStarted) mdnsStarted = MDNS.begin(ROBOT_NAME);
       String name = host.substring(0, host.length() - 6);   // without ".local"
       for (int i = 0; i < 3 && serverIp == IPAddress(); i++) serverIp = MDNS.queryHost(name, 2000);
       if (serverIp == IPAddress()) {
@@ -1224,21 +1258,44 @@ String serverUrl() {
   return url.substring(0, hostStart) + ip.toString() + url.substring(hostEnd);
 }
 
+// With a second network set (WIFI2_SSID): looks around and picks the home network if it's in
+// range, else the second one. Neither in range: the home one (and later Happy's own network).
+void pickNetwork() {
+  wifiSsid = WIFI_SSID;
+  wifiPass = WIFI_PASS;
+  if (strlen(WIFI2_SSID) == 0) return;
+  Serial.println("Wi-Fi: looking for the home network and the second one...");
+  int found = WiFi.scanNetworks();
+  bool home = false, second = false;
+  for (int i = 0; i < found; i++) {
+    home   |= WiFi.SSID(i) == WIFI_SSID;
+    second |= WiFi.SSID(i) == WIFI2_SSID;
+  }
+  WiFi.scanDelete();
+  if (!home && second) {
+    wifiSsid = WIFI2_SSID;
+    wifiPass = WIFI2_PASS;
+    Serial.printf("Wi-Fi: away from home, using %s and %s\n", WIFI2_SSID,
+                  strlen(STT_URL_REMOTE) ? STT_URL_REMOTE : "STT_URL (no STT_URL_REMOTE set!)");
+  }
+}
+
 // Joins the router. If that doesn't work within ROUTER_WAIT_MS, Happy starts its own network.
 void connectWifi() {
   if (apMode || WiFi.status() == WL_CONNECTED) return;
   face = FACE_SLEEP;
-  Serial.printf("Wi-Fi: connecting to %s", WIFI_SSID);
   static bool eventsHooked = false;
   if (!eventsHooked) { WiFi.onEvent(onApEvent); eventsHooked = true; }
-  WiFi.setHostname("Happy");  // name shown in the router's client list; must come before WiFi.mode()
+  WiFi.setHostname(ROBOT_NAME);  // name shown in the router's client list; must come before WiFi.mode()
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
+  pickNetwork();
+  Serial.printf("Wi-Fi: connecting to %s", wifiSsid);
   // Mesh (e.g. Deco): several access points share one SSID. The default fast scan joins the
   // first one it hears; scan all channels and join the one with the strongest signal instead.
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(wifiSsid, wifiPass);
   unsigned long t0 = millis();
   while (WiFi.status() != WL_CONNECTED) {
     delay(300); Serial.print(".");
@@ -1271,7 +1328,7 @@ bool roamToStrongerAp() {
   int found = WiFi.scanNetworks(false, false, false, 120);   // ~120 ms per channel, stays connected
   int best = -1;
   for (int i = 0; i < found; i++) {
-    if (WiFi.SSID(i) != WIFI_SSID || WiFi.BSSIDstr(i) == currentBssid) continue;
+    if (WiFi.SSID(i) != wifiSsid || WiFi.BSSIDstr(i) == currentBssid) continue;
     if (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best)) best = i;
   }
   if (best < 0 || WiFi.RSSI(best) < current + ROAM_BETTER_DB) {
@@ -1285,12 +1342,12 @@ bool roamToStrongerAp() {
   Serial.printf("Wi-Fi: switching to %s (channel %d, %d dBm)\n",
                 WiFi.BSSIDstr(best).c_str(), channel, WiFi.RSSI(best));
   WiFi.scanDelete();
-  WiFi.begin(WIFI_SSID, WIFI_PASS, channel, bssid);
+  WiFi.begin(wifiSsid, wifiPass, channel, bssid);
   unsigned long t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(100);
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Wi-Fi: that access point didn't answer, joining the strongest one again");
-    WiFi.begin(WIFI_SSID, WIFI_PASS);   // falls back to the scan-and-pick-strongest join
+    WiFi.begin(wifiSsid, wifiPass);     // falls back to the scan-and-pick-strongest join
     t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(100);
   }
@@ -1616,10 +1673,26 @@ bool talkToHappyLocked(size_t samples, bool needName) {
     Serial.printf("Turning to the voice: %+.0f deg\n", facePan);
   }
   face = FACE_THINK;
+  NetworkClientSecure tls;       // only for https:// (the Cloudflare Tunnel); declared first, so it outlives http
   HTTPClient http;
   http.setTimeout(60000);        // Whisper + Gemma + Kokoro; the first request after a restart is slower
-  http.begin(serverUrl());
+  String url = serverUrl();
+  if (url.startsWith("https://")) {
+    tls.useBuiltinCACertBundle();  // checks the server's certificate against the usual root CAs
+    http.begin(tls, url);
+  } else {
+    http.begin(url);
+  }
+  // the secret stt_server.py asks for on requests through the tunnel (sent on the home network too, harmless)
+  if (strlen(HAPPY_KEY)) http.addHeader("X-Happy-Key", HAPPY_KEY);
+#if defined(CF_ACCESS_ID) && defined(CF_ACCESS_SECRET)
+  if (url.startsWith("https://")) {   // Cloudflare Access service token: checked before the PC sees anything
+    http.addHeader("CF-Access-Client-Id", CF_ACCESS_ID);
+    http.addHeader("CF-Access-Client-Secret", CF_ACCESS_SECRET);
+  }
+#endif
   http.addHeader("Content-Type", "application/octet-stream");
+  http.addHeader("X-Happy-Robot", ROBOT_NAME);              // which robot: its own personality and memory
   http.addHeader("X-Happy-Wake", needName ? "1" : "0");
   http.addHeader("X-Happy-Settings", settingsHeader());   // so the AI knows the current settings
   // the room noise goes just in front of the recording (pcm has room for it there)
@@ -1633,7 +1706,11 @@ bool talkToHappyLocked(size_t samples, bool needName) {
 
   int code = http.POST((uint8_t*)body, (noiseN + samples) * sizeof(int16_t));
   if (code != 200) {
-    Serial.printf("HTTP error %d: %s\n", code, http.errorToString(code).c_str());
+    Serial.printf("HTTP error %d: %s (%s)\n", code, http.errorToString(code).c_str(), url.c_str());
+    if (code == 401 || code == 403)
+      Serial.println("Refused: HAPPY_KEY in secrets.h must match brain/happy_key.txt (or check the Cloudflare Access token)");
+    else if (code == 502 || code == 530)
+      Serial.println("Cloudflare can't reach the PC: is it on, with cloudflared and stt_server.py running?");
     // -1/-3 (can't connect / upload cut off) with a weak signal = Wi-Fi range, not the server
     if (!apMode) Serial.printf("Wi-Fi signal: %d dBm (below -75 is weak)\n", WiFi.RSSI());
     if (code < 0) serverIp = IPAddress();   // look the PC's name up again next time
@@ -1749,8 +1826,9 @@ void setup() {
   connectWifi();
   xTaskCreatePinnedToCore(wifiTask, "wifi", 4096, nullptr, 1, nullptr, 0);
 
-  if (USE_SERVOS) Serial.println("Ready. Say \"Happy, ...\" (BOOT push-to-talk is off: servo 3 uses GPIO 0).");
-  else if (HANDS_FREE) Serial.println("Ready. Say \"Happy, ...\" (or hold BOOT, talk, release).");
+  Serial.printf("Robot: %s (the PC answers with this robot's personality and memory)\n", ROBOT_NAME);
+  if (USE_SERVOS) Serial.printf("Ready. Say \"%s, ...\" (BOOT push-to-talk is off: servo 3 uses GPIO 0).\n", ROBOT_NAME);
+  else if (HANDS_FREE) Serial.printf("Ready. Say \"%s, ...\" (or hold BOOT, talk, release).\n", ROBOT_NAME);
   else            Serial.println("Ready. Hold BOOT, talk, release.");
 }
 

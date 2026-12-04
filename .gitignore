@@ -6,4 +6,5 @@ secrets*.h
 photo*.jpg
 last_recording*.wav
 memory.md
+happy_key.txt
 build/

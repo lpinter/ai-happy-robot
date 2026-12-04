@@ -1,0 +1,5 @@
+{
+  "wake_words": ["furby"],
+  "voice": "am_puck",
+  "speed": 1.0
+}

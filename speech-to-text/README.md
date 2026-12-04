@@ -31,8 +31,12 @@ Run all commands in **PowerShell** (Start menu → "PowerShell"), not in the old
 | `brain/start_happy.ps1` | Starts LM Studio's server, then `stt_server.py`, and logs to `brain/logs/stt_server.log` |
 | `brain/install_autostart.ps1` | Makes Windows run `start_happy.ps1` every time you log on |
 | `firmware/stt_client/stt_client.ino` | ESP32 sketch: listens, sends audio, plays the answer, shows Happy's face on the OLED |
-| `../examples/personality.md` | Happy's character. Gemma reads it before every answer |
-| `brain/memory.md` | What Happy has learned from you. Gemma reads it before every answer, and Happy adds to it |
+| `robots/happy/personality.md` | Happy's character. Gemma reads it before every answer |
+| `robots/happy/memory.md` | What Happy has learned from you. Gemma reads it before every answer, and Happy adds to it |
+| `robots/happy/secrets.h` | Happy's Wi-Fi and PC address for the firmware (from `firmware/stt_client/secrets.example.h`) |
+| `robots/happy/robot.json` | Optional: Happy's wake words and voice |
+| `robots/furby/...` | The same for a second robot named Furby (Step 12) |
+| `brain/happy_key.txt` | The secret for using the robots away from home (Step 11) |
 
 ## What you need first
 
@@ -41,7 +45,8 @@ Run all commands in **PowerShell** (Start menu → "PowerShell"), not in the old
 - A Windows PC with an Nvidia graphics card. It also works without one, just much slower.
 - LM Studio with the Gemma model downloaded (see pinter.org/archives/17888 and /18014).
 - Arduino IDE with the "esp32 by Espressif Systems" boards package, version 4.0.0 or newer.
-- The PC and the ESP32 on the **same Wi-Fi network**.
+- The PC and the ESP32 on the **same Wi-Fi network**. (To take Happy elsewhere, e.g. on your
+  phone's hotspot, see Step 11 once everything works at home.)
 
 ---
 
@@ -240,20 +245,31 @@ can't reach the PC either.
 
 ## Step 8: Program the robot
 
-1. Open `firmware/stt_client/stt_client.ino` in the Arduino IDE.
-2. Edit the three lines at the top:
+1. Copy `firmware/stt_client/secrets.example.h` to `robots/happy/secrets.h` (the robot's own
+   folder, see Step 12) and fill in the first three values:
    ```cpp
-   const char* WIFI_SSID = "your-wifi";
-   const char* WIFI_PASS = "your-password";
-   const char* STT_URL   = "http://192.168.1.50:8000/talk";   // your PC's IPv4, path /talk
+   #define WIFI_SSID "your-wifi"
+   #define WIFI_PASS "your-password"
+   #define STT_URL   "http://192.168.1.50:8000/talk"   // your PC's IPv4, path /talk
    ```
    The ESP32-S3 only connects to **2.4 GHz** Wi-Fi.
-3. Choose these settings in the **Tools** menu:
+2. Plug in USB-C on the **TTL** (right) port and run, in the repository folder:
+   ```powershell
+   make upload happy
+   ```
+   (`make upload happy PORT=COM5` if the board isn't on `COM3`). It builds with the settings
+   below and opens a serial monitor after the upload.
+3. Or use the Arduino IDE: copy `robots/happy/secrets.h` next to `stt_client.ino`, open
+   `firmware/stt_client/stt_client.ino`, and choose these settings in the **Tools** menu:
    - Board: **ESP32S3 Dev Module**
    - Flash Size: **16MB**
    - PSRAM: **OPI PSRAM**. This one is required: recordings and answers are kept in PSRAM.
+   - Partition Scheme: **16M Flash (3MB APP/9.9MB FATFS)**. The default one leaves only 1.25 MB
+     for the sketch, which is full once HTTPS is in (Step 11). Happy's saved settings survive the change.
    - Port: your board's COM port, e.g. `COM5`
-4. Plug in USB-C on the **TTL** (right) port and click **Upload**.
+
+   Click **Upload**, then delete the copied `secrets.h` again (`make upload` refuses to run
+   while it's there).
 
 **Test:** open the **Serial Monitor** at **115200** baud and press **RST** on the board. Expected:
 ```
@@ -275,7 +291,7 @@ Wi-Fi: started Happy's own network "Happy-Robot" (password "happy1234"), Happy's
 3. The Serial Monitor shows `Wi-Fi: a computer joined Happy's network, IP 192.168.4.2`. From then
    on Happy sends to that address, using the port and path from `STT_URL`. You don't need to edit it.
 
-To change the network name or password, add `AP_SSID` and `AP_PASS` to `secrets.h` (see
+To change the network name or password, add `AP_SSID` and `AP_PASS` to the robot's `secrets.h` (see
 `secrets.example.h`). The password needs at least 8 characters. Happy stays on its own network
 until it restarts. Press **RST** to try the router again.
 
@@ -380,11 +396,12 @@ Microphone settings you can adjust in the sketch:
 | `VOICE_RESET_MS` | `50` | Clicks or bumps keep the recording going (raise it) |
 | `FOLLOW_UP_MS` | `8000` | Happy keeps answering things not meant for it (`0` = always need the name) |
 
-The name Happy answers to is set on the server: `py stt_server.py --wake-words happy,robot`
-(`--wake-words ""` answers everything it hears).
+Happy answers to its name. To add more names (or answer everything it hears), set `wake_words` in
+`robots/happy/robot.json` (Step 12.3).
 
-To hear exactly what the microphone picked up, play `last_recording.wav`. It's in the `brain`
-folder when you start the server by hand, and in `brain\logs` when it runs from autostart.
+To hear exactly what the microphone picked up, play `last_recording.wav`. It's in `brain\happy`
+when you start the server by hand, and in `brain\logs\happy` when it runs from autostart (one
+folder per robot).
 
 **Noise filter.** Before Whisper listens, the server removes the room's steady noise (fans, hum,
 hiss) with the noise clip the ESP32 recorded while waiting for "Happy". `last_recording_clean.wav`,
@@ -397,13 +414,13 @@ next to `last_recording.wav`, is what Whisper actually heard, and the log shows
 
 Happy only keeps the last few exchanges in its head (`--history`, default 6), and it forgets them
 when the server restarts. Things worth keeping (your friends' names, a corrected pronunciation, a new
-word) go into `brain/memory.md`: Happy adds a hidden `[REMEMBER: ...]` note to its answer, the
+word) go into `robots/happy/memory.md`: Happy adds a hidden `[REMEMBER: ...]` note to its answer, the
 server removes it before speaking, saves the fact, and prints `memory : ...` in the log.
 
-- See the list: open `brain/memory.md`, or `curl.exe http://localhost:8000/memory`
+- See the list: open `robots/happy/memory.md`, or `curl.exe http://localhost:8000/memory`
 - Fix or forget something: edit or delete the line in `memory.md`. Changes apply on the next answer, no restart needed
 - Teach on purpose: "Happy, remember that Jane is our friend"
-- Turn it off: `py stt_server.py --memory ""`
+- Turn it off: `py stt_server.py --no-memory`
 
 ### Settings you can change by voice
 
@@ -509,6 +526,236 @@ see the [text-to-speech guide](../text-to-speech/README.md), Step 9.
 powershell -ExecutionPolicy Bypass -File install_autostart.ps1 -Uninstall
 ```
 
+## Step 11 (optional): Use Happy away from home
+
+Take Happy to work, connect it to your phone's hotspot, and it still uses the PC at home:
+
+```
+ Happy ── phone hotspot ── internet ──► Cloudflare ──► cloudflared on the PC ──► stt_server.py
+          (WIFI2_SSID)                 https://robots.example.org  (tunnel, outgoing)    localhost:8000
+```
+
+`cloudflared` on the PC opens an **outgoing** connection to Cloudflare, and Cloudflare sends the
+requests for `robots.example.org` through it. You don't open any port on the router, and it
+works even if your internet provider gives you no public IP address. The connection is HTTPS,
+so your voice is encrypted on the way. Replace `example.org` with your own domain everywhere
+below.
+
+What you need:
+- A domain whose DNS can move to Cloudflare (the free plan is enough). It can stay registered
+  at Namecheap or wherever it is now; only its nameservers change.
+- The home PC switched on, not asleep, and logged on (the Happy Brain task from Step 10 starts at logon).
+  Set **Settings → System → Power → Sleep** to **Never** while plugged in.
+
+### 11.1 Move the domain's DNS to Cloudflare
+
+Your website and email keep working **only if every DNS record is copied**, so go slowly here.
+
+1. Write down the records you have now. They're at your registrar (Namecheap: Domain List →
+   **Manage** → **Advanced DNS**), or wherever its nameservers point (e.g. a Lightsail DNS zone:
+   Lightsail → **Domains & DNS**). Typical ones: `A @` → the web server's IP, `CNAME www`,
+   `MX` and `TXT` records for email.
+2. Create a free account at [dash.cloudflare.com](https://dash.cloudflare.com), click
+   **Add a domain**, enter your domain, choose the **Free** plan.
+3. Cloudflare imports the records it finds. Compare them with your list and add any missing ones.
+   For the existing records (website, email) set **Proxy status** to **DNS only** (grey cloud), so
+   they behave exactly as before.
+4. Cloudflare shows two nameservers (e.g. `xxx.ns.cloudflare.com`). At Namecheap: Domain List →
+   **Manage** → **Nameservers** → **Custom DNS**, enter the two, and save.
+5. Wait until Cloudflare emails you that the domain is **Active** (minutes, sometimes a few hours).
+
+**Test:** your website still opens, and email still arrives.
+
+### 11.2 Create the tunnel
+
+1. Install cloudflared on the PC:
+   ```powershell
+   winget install --id Cloudflare.cloudflared
+   ```
+2. In the Cloudflare dashboard open **Zero Trust** → **Networks** → **Tunnels** (menu names change
+   now and then; search for "Tunnels"). The first time, Zero Trust asks for a team name and a
+   plan: choose **Free**.
+3. **Create a tunnel** → **Cloudflared** → name it `robots`.
+4. Choose **Windows**. Copy the `cloudflared.exe service install <long token>` command and run it in a
+   PowerShell started with **Run as administrator**. This installs cloudflared as a Windows
+   service: it starts with Windows, even before you log on. The dashboard then shows the
+   tunnel as **Healthy**.
+5. Add a **Public hostname** (also called a published application route):
+   - Subdomain: `robots`, Domain: `example.org`
+   - Service type: **HTTP**, URL: `localhost:8000`
+
+   Cloudflare creates the DNS record and the HTTPS certificate for `robots.example.org` itself.
+
+**Test:** on your phone, with **Wi-Fi off** (mobile data), open `https://robots.example.org/health`.
+You should see the same JSON as in Step 5.
+
+### 11.3 Set the secret key
+
+Anyone who finds `robots.example.org` could use your PC's GPU and read your robots' memories. So
+`stt_server.py` refuses every request that comes through the tunnel unless it carries a secret
+key (only `/health` stays open). Requests from your home network don't need it.
+
+Make a random key and save it next to `stt_server.py` (`happy_key.txt` is gitignored):
+```powershell
+cd D:\_Laci\_Current\Projects\Git\AI\ai-happy-robot\speech-to-text\brain
+$b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+-join ($b | ForEach-Object { $_.ToString("x2") }) | Set-Content happy_key.txt -NoNewline -Encoding ascii
+Get-Content happy_key.txt
+```
+Restart the server (Step 10). The log now says `Internet requests: need the key in ...happy_key.txt`.
+
+**Test** (from the PC is fine, the request still goes through Cloudflare):
+```powershell
+$key = Get-Content happy_key.txt
+'{"text":"Hi Happy"}' | curl.exe -X POST https://robots.example.org/chat -H "Content-Type: application/json" --data-binary "@-"
+'{"text":"Hi Happy"}' | curl.exe -X POST https://robots.example.org/chat -H "Content-Type: application/json" -H "X-Happy-Key: $key" --data-binary "@-"
+```
+The first one returns `{"error": "forbidden"}` (and the log shows `refused POST /chat`), and the
+second one returns Happy's answer.
+
+### 11.4 Tell the robot
+
+Add these to the robot's `secrets.h` (`robots/happy/secrets.h`, see `secrets.example.h`), with
+the key from `happy_key.txt`:
+```cpp
+#define WIFI2_SSID     "your-phone-hotspot"
+#define WIFI2_PASS     "hotspot-password"
+#define STT_URL_REMOTE "https://robots.example.org/talk"
+#define HAPPY_KEY      "the-key-from-happy_key.txt"
+```
+Upload again with `make upload happy` (it uses the partition scheme from Step 8: the HTTPS code
+needs the room).
+
+At start-up Happy looks around: if the home network (`WIFI_SSID`) is in range, it uses it and
+`STT_URL`, as before. If only `WIFI2_SSID` is in range, it joins that and sends everything to
+`STT_URL_REMOTE`. Happy decides when it connects, so after moving it, press **RST**.
+
+The hotspot must offer **2.4 GHz**: on an iPhone turn on **Maximize Compatibility** (Settings →
+Personal Hotspot); on Android set the hotspot's **AP band** to **2.4 GHz**.
+
+**Test:** turn on the hotspot, take Happy out of range of the home Wi-Fi (or turn the home Wi-Fi
+off for a moment), and press **RST**. Expected in the Serial Monitor:
+```
+Wi-Fi: away from home, using your-phone-hotspot and https://robots.example.org/talk
+Wi-Fi: connecting to your-phone-hotspot....
+Wi-Fi: connected, IP 172.20.10.2, ...
+```
+Then talk to it as usual. Each answer takes 1–3 seconds longer than at home (the audio goes
+over mobile data both ways), and uses roughly 0.5–1 MB of data.
+
+### 11.5 Optional: Cloudflare Access (a second lock)
+
+With a service token, Cloudflare itself turns away every request without it, before it reaches
+your PC:
+1. Zero Trust → **Access** → **Service auth** → **Service Tokens** → **Create**. Copy the
+   Client ID and Client Secret (the secret is shown only once).
+2. Zero Trust → **Access** → **Applications** → **Add an application** → **Self-hosted**,
+   domain `robots.example.org`. Add a policy with action **Service Auth** that includes this
+   service token.
+3. In `secrets.h`:
+   ```cpp
+   #define CF_ACCESS_ID     "xxxxxxxx.access"
+   #define CF_ACCESS_SECRET "xxxxxxxx"
+   ```
+   and upload again.
+
+After this, `/health` in the browser is blocked too. To test with curl, add
+`-H "CF-Access-Client-Id: ..." -H "CF-Access-Client-Secret: ..."`.
+
+All your robots use the same tunnel, key and service token (Step 12).
+
+## Step 12 (optional): More robots on the same PC
+
+One PC can run the brain for several robots at the same time, e.g. **Happy** and **Furby**. Each
+robot has its own name, personality, wake word, voice, long-term memory and conversation, so
+Furby doesn't know what you told Happy. They share Whisper, Gemma, Kokoro and the GPU: when two
+robots talk at the same moment, the second one waits a few seconds longer for its answer.
+
+Everything that belongs to one robot is in its own folder, named after the robot:
+```
+speech-to-text/robots/
+  happy/
+    personality.md   its character (in git)
+    memory.md        what it has learned from you (gitignored, made when it first learns something)
+    secrets.h        Wi-Fi, PC address, ROBOT_NAME, key for the firmware (gitignored)
+    robot.json       optional: wake words, voice (12.3)
+  furby/
+    ...the same files
+```
+The robot sends its name (`ROBOT_NAME` in its `secrets.h`) with every recording, and the server
+answers with that folder's personality and memory. The server log shows which robot is talking
+(`[furby 192.168.68.61] 2.1s audio ...`), and its recordings go to `brain\logs\furby\`.
+
+### 12.1 Program a robot
+
+Each robot's `secrets.h` is in its folder; Furby's has these two lines more than Happy's:
+```cpp
+#define ROBOT_NAME "furby"           // the same as its folder name
+#define AP_SSID    "Furby-Robot"     // its own network name, if there's no router
+```
+Plug the robot in and upload with its folder name:
+```powershell
+make upload happy
+make upload furby
+make upload furby PORT=COM7   # another COM port
+```
+The build uses that folder's `secrets.h` as it is, without copying or renaming it, and each robot
+gets its own build folder (`build\happy`, `build\furby`). The upload stops if `ROBOT_NAME` in
+`secrets.h` doesn't match the folder name. `make robots` lists the robot folders.
+At start-up the Serial Monitor shows `Robot: furby`, and the robot is called `furby` in the
+router's client list.
+
+In the Arduino IDE, copy the robot's `secrets.h` next to `stt_client.ino` before you upload, and
+delete it afterwards (`make upload` refuses to run while it's there, so it can't be used by mistake).
+
+**A new robot:** in the repository folder, run
+```powershell
+make create-robot sparky
+```
+The name uses lowercase a-z, 0-9, `-` and `_`. It creates `robots/sparky/` with:
+
+| File | What's in it |
+|------|--------------|
+| `personality.md` | A starter character ("You are Sparky, ..."): edit it |
+| `robot.json` | Server settings: wake word `sparky`, voice `af_heart`, speed `1.0` (see 12.3) |
+| `secrets.h` | A copy of Happy's (Wi-Fi, PC address, hotspot, key) with `ROBOT_NAME "sparky"` and `AP_SSID "Sparky-Robot"`. `make create-robot sparky FROM=furby` copies Furby's instead |
+
+`memory.md` appears when the robot first learns something. It stops if the folder already exists.
+Then `make restart` (so the log lists it) and `make upload sparky`.
+
+### 12.2 Give it a character
+
+Edit `robots/furby/personality.md` (a starter file is included), then restart the server
+(Step 10). Without the file, the robot gets a plain built-in personality, and the log says
+`built-in personality (file not found)`.
+
+### 12.3 Optional: robot.json
+
+To change more than the personality, create `robot.json` in the robot's folder. Every key is optional:
+```json
+{
+  "wake_words": ["furby", "furbie", "furry"],
+  "voice": "am_puck",
+  "speed": 1.1
+}
+```
+| Key | What it does |
+|-----|--------------|
+| `wake_words` | The names it answers to (default: its folder name). Add the ways Whisper mishears its name: check the `you    :` lines in the log. `[]` = answer everything |
+| `voice`, `speed` | Its Kokoro voice and speaking speed (default: `--voice`, `--speed`; voices: see the [text-to-speech guide](../text-to-speech/README.md)) |
+| `title` | How the AI calls it, if not its name with a capital letter |
+
+Restart the server after changing it. The log lists every robot folder at start-up:
+```
+Robot 'furby': personality ...\robots\furby\personality.md, wake words furbie, furby, furry, voice am_puck, memory ...\robots\furby\memory.md
+```
+
+**Test** without the robot (the `robot` field picks one; no field = Happy):
+```powershell
+'{"robot":"furby","text":"Hi Furby, who are you?"}' | curl.exe -X POST http://localhost:8000/chat -H "Content-Type: application/json" --data-binary "@-"
+curl.exe "http://localhost:8000/memory?robot=furby"
+```
+
 ---
 
 ## Troubleshooting
@@ -523,12 +770,21 @@ powershell -ExecutionPolicy Bypass -File install_autostart.ps1 -Uninstall
 | ESP32: `HTTP error -1` (connection refused) | Wrong PC IP in `STT_URL`, the firewall rule from Step 7 is missing, or the server isn't running |
 | ESP32: `HTTP error -11` (read timeout) | The PC is too slow or the model is still loading. Try again, or use `--model base.en` |
 | ESP32 stuck on `Wi-Fi: connecting....` | Wrong Wi-Fi name or password, or a 5 GHz-only network |
-| ESP32 starts `Happy-Robot` although the router is on | Same as above: it couldn't join the router within 20 s. Fix `secrets.h` and press RST |
+| ESP32 starts `Happy-Robot` although the router is on | Same as above: it couldn't join the router within 20 s. Fix the robot's `secrets.h`, upload again and press RST |
 | `No computer has joined "Happy-Robot" yet` | Join the Happy-Robot Wi-Fi from the PC first |
 | On Happy-Robot: `HTTP error -1` | The firewall rule from Step 7 is missing, or the server isn't running |
 | `No PSRAM!` | Tools → PSRAM → **OPI PSRAM**, then upload again |
+| `Sketch too big` when compiling | Tools → Partition Scheme → **16M Flash (3MB APP/9.9MB FATFS)** (Step 8) |
+| Away from home: `HTTP error 403` | `HAPPY_KEY` in `secrets.h` doesn't match `brain/happy_key.txt`, or the key file is missing (the server log says which). With Cloudflare Access: check the service token |
+| Away from home: `HTTP error 502` or `530` | Cloudflare can't reach the PC: it's off or asleep, the cloudflared service isn't running, or `stt_server.py` isn't |
+| Away from home: `HTTP error -1` | No internet on the hotspot, a typo in `STT_URL_REMOTE`, or the domain's DNS isn't active on Cloudflare yet |
+| Furby answers like Happy, or knows what you told Happy | It was uploaded with Happy's settings: `make upload furby`. Check `Robot: furby` at start-up and `[furby ...]` in the server log |
+| Furby never answers in hands-free mode | Whisper writes its name differently: look at the `you    :` lines in the log and add that spelling to `wake_words` in `robots/furby/robot.json` |
+| `No secrets.h` when compiling | Upload with `make upload <robot>`, not plain `arduino-cli compile`; in the Arduino IDE copy the robot's `secrets.h` next to the sketch first |
+| `make upload`: `secrets.h says ROBOT_NAME ...` | Set `#define ROBOT_NAME` in that folder's `secrets.h` to the folder name |
+| Happy uses the home network although you're away | It found `WIFI_SSID` at start-up. Press **RST** where only the hotspot is in range |
 | `You:` is empty / `peak` near 0 | Mic wiring (SD on GPIO 1, L/R to GND) or set `MIC_SLOT = 1` |
 | Whisper gets the words wrong | Play `last_recording.wav` and tune `GAIN_SHIFT`; speak 20–30 cm from the mic |
 | Answers are slow | Gemma and Whisper share the GPU. Use `--model small` (or `base.en`) or a smaller Gemma |
-| Happy calls itself by the wrong name | Edit `../examples/personality.md`, then restart the server |
+| Happy calls itself by the wrong name | Edit `robots/happy/personality.md`, then restart the server |
 | Text is right but there's no sound, or the sound is bad | See the [text-to-speech guide](../text-to-speech/README.md) |

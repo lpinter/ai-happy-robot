@@ -85,10 +85,21 @@ if (-not (Test-Path $python)) {
 $env:PYTHONIOENCODING = "utf-8"
 # Once the Kokoro voice is downloaded, don't ask huggingface.co for it again. On Happy's own
 # Wi-Fi network there is no internet, and those lookups stall the start-up for a long time.
+# Only when every robot's voice (robots\<name>\robot.json, default af_heart) is downloaded already:
+# a new voice is downloaded once, online.
 $kokoroCache = Join-Path $env:USERPROFILE ".cache\huggingface\hub\models--hexgrad--Kokoro-82M"
-if (Test-Path $kokoroCache) {
+$voices = @("af_heart")
+Get-ChildItem (Join-Path $here "..\robots\*\robot.json") -ErrorAction SilentlyContinue | ForEach-Object {
+    try { $v = (Get-Content $_.FullName -Raw | ConvertFrom-Json).voice; if ($v) { $voices += $v } } catch {}
+}
+$missing = @($voices | Select-Object -Unique | Where-Object {
+    -not (Get-ChildItem (Join-Path $kokoroCache "snapshots\*\voices\$_.pt") -ErrorAction SilentlyContinue)
+})
+if ((Test-Path $kokoroCache) -and $missing.Count -eq 0) {
     $env:HF_HUB_OFFLINE = "1"
-    Say "Kokoro voice found in the cache - Hugging Face offline mode (no internet needed)"
+    Say "Kokoro voices found in the cache - Hugging Face offline mode (no internet needed)"
+} else {
+    Say "Kokoro voice(s) not downloaded yet: $($missing -join ', ') - starting online to download them"
 }
 # -u = unbuffered, so lines appear in the log immediately.
 # cmd does the redirection so the log stays plain UTF-8 (PowerShell 5.1 would write UTF-16).

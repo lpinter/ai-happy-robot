@@ -1,0 +1,5 @@
+{
+  "wake_words": ["happy"],
+  "voice": "af_heart",
+  "speed": 1.0
+}

@@ -200,4 +200,4 @@ curl.exe http://localhost:8000/health
 | Sound is distorted, or the board resets while talking | Lower `VOLUME`; power the amp from a good 5 V supply |
 | The answer stops halfway | Raise `MAX_REPLY_SECONDS` in the sketch |
 | Voice sounds too fast or too slow | `--speed` (Step 4) |
-| Happy pronounces a word wrong | Rephrase it in `examples/personality.md`, or spell it as it sounds |
+| Happy pronounces a word wrong | Rephrase it in `speech-to-text/robots/happy/personality.md`, or spell it as it sounds |
