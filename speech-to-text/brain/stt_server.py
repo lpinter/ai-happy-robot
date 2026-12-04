@@ -11,7 +11,10 @@ Endpoints:
                 X-Happy-Set (settings to change and save on the robot, e.g. "volume=50"; empty = none),
                 X-Happy-Show ("settings" = show the settings on the display instead of the face,
                 "signal" / "hide_signal" = show / hide the Wi-Fi signal bars,
-                "level" / "hide_level" = show / hide the mic level bars)
+                "level" / "hide_level" = show / hide the mic level bars,
+                "hear" / "hide_hear" = show what Happy hears as scrolling text instead of the face / hide it,
+                "clear" = back to the plain face: hides the heard text, the settings list, the
+                signal and level bars and the settings-change notice)
                 request header X-Happy-Wake: 1 -> only answer if the text contains a wake word
                 (hands-free mode); otherwise the response is empty with X-Happy-Ignored: 1
                 request header X-Happy-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
@@ -42,6 +45,10 @@ settings, and the robot lists the setting names and values on its display.
 "Happy, show (wifi) signal" / "hide (wifi) signal" also skip the AI: X-Happy-Show: signal / hide_signal
 turns the robot's Wi-Fi signal bars on or off; "show (voice/sound) level" / "hide level" (level /
 hide_level) does the same for its mic level bars.
+"Happy, show what you hear" / "hide what you hear" (hear / hide_hear): the robot replaces its face
+with a scrolling log of what Whisper heard (white = ignored, yellow = taken as a prompt), or brings
+the face back. "Happy, clear screen" / "hide all" (clear) hides everything the display shows
+(heard text, settings list, signal and level bars, the settings-change notice) and brings the face back.
 
 Audio in (/talk and /stt):
   * Content-Type: application/octet-stream -> raw PCM, 16 kHz, 16-bit LE, mono (ESP32)
@@ -181,13 +188,23 @@ SHOW = r"show|shows|shoe|shoes|sure|display"
 SHOW_SETTINGS = re.compile(rf"\b({SHOW}|list)\b.*\bsettings?\b", re.I)
 SHOW_SETTINGS_REPLY = "Here are my settings."
 # Bars on the robot's display, shown or hidden by a fixed command (X-Happy-Show: <name> / hide_<name>):
-# "Happy, show (wifi) signal" / "hide (wifi) signal", "Happy, show (voice/sound) level" / "hide level"
+# "Happy, show (wifi) signal" / "hide (wifi) signal", "Happy, show (voice/sound) level" / "hide level",
+# and "Happy, show what you hear" / "hide what you hear" (the heard text instead of the face)
 BAR_DISPLAYS = {   # name -> (what the person says, Happy's answer to show, to hide)
     "signal": (re.compile(rf"\b({SHOW}|hide)\b.*\bsignal\b", re.I),
                "Here is my Wi-Fi signal.", "Okay, signal hidden."),
     "level": (re.compile(rf"\b({SHOW}|hide)\b.*\blevels?\b", re.I),
               "Here is how loud I hear you.", "Okay, level hidden."),
+    # Whisper sometimes writes "hear" as "here"
+    "hear": (re.compile(rf"\b({SHOW}|hide)\b.*\bwhat\s+(you|u)\s+(hear|heard|here)\b", re.I),
+             "Here is what I hear.", "Okay, back to my face."),
 }
+# "Happy, clear screen" (or "clear the/your screen/display") / "Happy, hide all" (or "hide
+# everything"): the robot hides everything it shows and goes back to its plain face (X-Happy-Show: clear).
+# Checked before the bars, so "hide all" isn't taken for one of them.
+CLEAR_DISPLAY = re.compile(r"\bclear\s+(the\s+|your\s+)?(screen|display)\b"
+                           r"|\bhide\s+(it\s+)?(all|everything)\b", re.I)
+CLEAR_DISPLAY_REPLY = "Okay, back to my face."
 
 
 def bar_display_command(text: str):
@@ -671,6 +688,11 @@ class Handler(BaseHTTPRequestHandler):
         if need_name and result["text"] and not heard_name(result["text"]):
             result["ignored"] = True
             print("  (ignored: no wake word)")
+            return result
+        if result["text"] and CLEAR_DISPLAY.search(result["text"]):
+            # a fixed command, no AI needed: the robot hides everything and shows its plain face
+            result.update(reply=CLEAR_DISPLAY_REPLY, show="clear")
+            print(f"  happy  : {CLEAR_DISPLAY_REPLY}  (display: clear)")
             return result
         bars = bar_display_command(result["text"])
         if bars:

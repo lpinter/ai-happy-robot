@@ -42,11 +42,17 @@
 // yellow = ok, green = good), updated every second, until "Happy, hide wifi signal".
 // "Happy, show voice level" does the same for the mic level, 10 times a second (red = silence,
 // yellow = keeps a recording going, green = wakes Happy), until "Happy, hide level".
+// "Happy, show what you hear" replaces the face with a scrolling log of what Whisper heard: white =
+// not meant for Happy (no "Happy" in it), yellow = taken as a prompt. It stays up (also while Happy
+// speaks) until "Happy, hide what you hear".
+// "Happy, clear screen" or "Happy, hide all" hides everything above (heard text, settings list,
+// signal and level bars, the settings-change notice) and brings back the plain face.
 //
 // Board: ESP32S3 Dev Module, Flash 16MB, PSRAM "OPI PSRAM" (needed for the buffers).
 // Core:  esp32 by Espressif 3.x (uses ESP_I2S.h, same as mic_test and amp_test).
 
 #include <WiFi.h>
+#include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <ESP_I2S.h>
 #include <SPI.h>
@@ -67,6 +73,13 @@
 #define AP_PASS "happy1234"
 #endif
 const unsigned long ROUTER_WAIT_MS = 20000;   // how long to try the router before making Happy's own network
+
+// Roaming (mesh Wi-Fi such as Deco): the ESP32 stays on the access point it joined, even when
+// Happy is carried next to another one. When the signal stays weak, look for a stronger one.
+const unsigned long ROAM_CHECK_MS  = 30000;   // how often to look at the signal
+const unsigned long ROAM_BACKOFF_MS = 120000; // after a scan that found nothing better, wait this long
+const int ROAM_WEAK_DBM   = -70;              // below this the signal counts as weak
+const int ROAM_BETTER_DB  = 8;                // only switch to an access point at least this much stronger
 
 // INMP441 wiring (from the README / mic_test)
 const int PIN_SCK = 42;
@@ -161,7 +174,8 @@ const uint16_t TEXT  = 0xFFFF;   // white
 // FACE_SETTINGS = "Happy, show settings": the setting names and values instead of the face,
 // until Happy knows you talked to it (the server's answer comes back, just before it speaks):
 // listening, thinking, errors and talk without "Happy" all keep the list up
-enum Face { FACE_SLEEP, FACE_IDLE, FACE_LISTEN, FACE_THINK, FACE_SPEAK, FACE_SAD, FACE_SETTINGS };
+// FACE_HEARD = "Happy, show what you hear": the heard text instead of the face (see "heard text" below)
+enum Face { FACE_SLEEP, FACE_IDLE, FACE_LISTEN, FACE_THINK, FACE_SPEAK, FACE_SAD, FACE_SETTINGS, FACE_HEARD };
 volatile Face face = FACE_SLEEP; // set by the main loop, drawn by faceTask
 volatile float mouthOpen = 0;    // 0..1, how loud Happy is speaking right now
 volatile bool settingsShown = false;   // the settings list is up; faceTask shows it for every face but FACE_SPEAK
@@ -205,6 +219,25 @@ extern volatile float wakeLevelNow;    // settings, defined below
 const int BAR_ROW_H = 16;
 int barRows() { return (signalShown ? 1 : 0) + (levelShown ? 1 : 0); }
 int barsTop() { return 128 - BAR_ROW_H * barRows(); }   // the first row the bars use (128 = none)
+
+// Heard text. "Happy, show what you hear": instead of the face, the display shows what Whisper
+// heard, newest at the bottom; new text scrolls in from below and pushes the older lines up.
+// Yellow = Happy took it as a prompt (it had "Happy" in it, or it was a follow-up), white = ignored.
+// The log is kept even while hidden, so showing it also shows what was heard just before.
+const uint16_t HEARD_PROMPT = 0xFFE0;    // yellow
+const uint16_t HEARD_HINT   = 0x8410;    // grey: "Say something..." while the log is empty
+const int HEARD_COLS      = 21;          // characters per line (6 px each)
+const int HEARD_LINE_H    = 10;          // 8 px font + 2 px gap
+const int HEARD_GAP       = 4;           // extra space between two things you said
+const int HEARD_MAX_LINES = 32;          // lines kept (the display shows about 12)
+const int HEARD_SCROLL_PX = 2;           // scroll speed: at least this many px per frame (30 ms)
+struct HeardLine { char text[HEARD_COLS + 1]; bool prompt; bool first; };   // first = starts an utterance
+HeardLine heardLines[HEARD_MAX_LINES];   // ring buffer: written by addHeard (core 1), read by faceTask
+int heardHead = 0, heardCount = 0;
+volatile uint32_t heardSeq = 0;          // +1 per utterance, so faceTask redraws
+int heardAdded = 0;                      // px of new text faceTask hasn't scrolled in yet
+volatile bool heardShown = false;
+portMUX_TYPE heardMux = portMUX_INITIALIZER_UNLOCKED;
 
 // The face to go back to when Happy isn't busy: the settings list if it's up, else the normal face.
 Face restingFace() { return settingsShown ? FACE_SETTINGS : FACE_IDLE; }
@@ -377,8 +410,10 @@ void oledShow() {
   digitalWrite(PIN_OLED_CS, HIGH);
 }
 
+int clipBottom = 127;            // px() draws nothing below this row (keeps the heard text above the bars)
+
 void px(int x, int y, uint16_t c) {
-  if (x < 0 || x > 127 || y < 0 || y > 127) return;
+  if (x < 0 || x > 127 || y < 0 || y > clipBottom) return;
   fb[y * 128 + x] = (c >> 8) | (c << 8);  // swap to big-endian
 }
 
@@ -455,6 +490,80 @@ int drawText(int x, int y, const char* s, uint16_t c, int scale = 1) {
 
 void drawSettingsScreen();       // below SETTINGS[]
 
+// Adds what Whisper heard to the heard-text log, word-wrapped to the display's width.
+// prompt = Happy took it as meant for it (drawn yellow). The text comes as UTF-8; the font only
+// has ASCII, so curly quotes, dashes and "..." become their plain versions, anything else a '?'.
+void addHeard(const String& s, bool prompt) {
+  String plain;
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = s[i];
+    if (c < 0x80) { plain += c < 32 ? ' ' : (char)c; continue; }
+    if (c == 0xE2 && i + 2 < s.length() && (uint8_t)s[i + 1] == 0x80) {
+      uint8_t d = s[i + 2];
+      plain += (d == 0x98 || d == 0x99) ? "'" : (d == 0x9C || d == 0x9D) ? "\"" :
+               (d == 0x93 || d == 0x94) ? "-" : d == 0xA6 ? "..." : "?";
+      i += 2;
+      continue;
+    }
+    plain += '?';
+    while (i + 1 < s.length() && ((uint8_t)s[i + 1] & 0xC0) == 0x80) i++;   // rest of the character
+  }
+  plain.trim();
+  HeardLine out[HEARD_MAX_LINES];
+  int n = 0;
+  for (const char* p = plain.c_str(); *p && n < HEARD_MAX_LINES;) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    int len = strlen(p), take = min(len, HEARD_COLS);
+    if (take < len) {                    // break at the last space that fits (long words: anywhere)
+      int sp = take;
+      while (sp > 0 && p[sp] != ' ') sp--;
+      if (sp > 0) take = sp;
+    }
+    memcpy(out[n].text, p, take);
+    out[n].text[take] = 0;
+    out[n].prompt = prompt;
+    out[n].first = n == 0;
+    n++;
+    p += take;
+  }
+  if (n == 0) return;
+  portENTER_CRITICAL(&heardMux);
+  int added = n * HEARD_LINE_H + (heardCount ? HEARD_GAP : 0);
+  for (int i = 0; i < n; i++) {
+    heardLines[heardHead] = out[i];
+    heardHead = (heardHead + 1) % HEARD_MAX_LINES;
+    if (heardCount < HEARD_MAX_LINES) heardCount++;
+  }
+  heardAdded = min(heardAdded + added, 128);
+  portEXIT_CRITICAL(&heardMux);
+  heardSeq = heardSeq + 1;
+}
+
+// The heard-text screen: the newest line ends at row `bottom`, older ones above it, everything
+// pushed `scroll` px down (new text that is still scrolling in from below).
+void drawHeardScreen(int bottom, int scroll) {
+  static HeardLine lines[HEARD_MAX_LINES];   // a copy, so the main loop never waits for the drawing
+  int head, count;
+  portENTER_CRITICAL(&heardMux);
+  memcpy(lines, heardLines, sizeof(lines));
+  head = heardHead;
+  count = heardCount;
+  portEXIT_CRITICAL(&heardMux);
+  if (count == 0) {
+    drawText(16, bottom / 2 - 4, "Say something...", HEARD_HINT);
+    return;
+  }
+  clipBottom = bottom;
+  int y = bottom + 1 - HEARD_LINE_H + scroll;  // top of the newest line
+  for (int i = 0; i < count && y > -HEARD_LINE_H; i++) {
+    const HeardLine& l = lines[(head - 1 - i + HEARD_MAX_LINES) % HEARD_MAX_LINES];
+    drawText(1, y + 1, l.text, l.prompt ? HEARD_PROMPT : TEXT);
+    y -= HEARD_LINE_H + (l.first ? HEARD_GAP : 0);
+  }
+  clipBottom = 127;
+}
+
 // How many of the 10 bars a reading fills (0 = not connected).
 int signalBars(int dbm) {
   if (dbm == 0) return 0;
@@ -521,8 +630,8 @@ void drawNotice() {
 
 // mouth = 0..18 (how open while speaking), dots = 0..3 (thinking animation),
 // look = how many pixels the eyes are moved sideways (toward a sound)
-// level = the mic level for the level bars (if shown)
-void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice, float level) {
+// level = the mic level for the level bars (if shown), scroll = the heard text's scroll-in (px)
+void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice, float level, int scroll) {
   memset(fb, 0, sizeof(fb));
   int eyeH = blink ? 2 : 18;
   switch (f) {
@@ -560,6 +669,12 @@ void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice, fl
     case FACE_SETTINGS:                            // "Happy, show settings"
       drawSettingsScreen();
       break;
+    case FACE_HEARD: {                             // "Happy, show what you hear"
+      int bottom = barRows() ? barsTop() - 1 : 127;                 // above the bars...
+      if (notice) bottom = (barRows() ? barsTop() - 9 : 119) - 2;   // ...and the notice line
+      drawHeardScreen(bottom, scroll);
+      break;
+    }
   }
   if (notice && f != FACE_SETTINGS) drawNotice();
   drawBarRows(level);
@@ -586,10 +701,23 @@ void faceTask(void*) {
   unsigned long nextLevelAt = 0;   // when to take the next mic level
   float level = 0;                 // the loudest mic block of the last LEVEL_REFRESH_MS
   float lookX = 0;                // smoothed eye shift in pixels, so the eyes glide over
+  int heardScroll = 0;             // px the heard text still has to scroll up
+  uint32_t lastHeard = 0;          // heardSeq last drawn (0 = heard text not on screen)
+  int lastScroll = 0;
   while (true) {
     Face f = face;
     if (settingsShown && f != FACE_SPEAK) f = FACE_SETTINGS;   // the list stays until Happy speaks
+    else if (heardShown) f = FACE_HEARD;                       // the heard text, even while speaking
     unsigned long now = millis();
+    portENTER_CRITICAL(&heardMux);                             // new heard text: scroll it in
+    int added = heardAdded;
+    heardAdded = 0;
+    portEXIT_CRITICAL(&heardMux);
+    if (f != FACE_HEARD) heardScroll = 0;                      // not on screen: no animation
+    else {
+      heardScroll = min(heardScroll + added, 128);
+      if (heardScroll > 0) heardScroll -= min(heardScroll, max(HEARD_SCROLL_PX, heardScroll / 6));
+    }
     if (signalShown && (long)(now - nextSignalAt) >= 0) {      // re-measure once a second
       signalDbm = (!apMode && WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
       nextSignalAt = now + 1000;
@@ -632,8 +760,12 @@ void faceTask(void*) {
     int lvl = levelShown ? (levelBars(level) * 3 + (lc == BAR_GREEN ? 2 : lc == BAR_YELLOW)) * 16
                            + levelBars(levelStartAt()) : -1;
     int key = ((f * 2 + blink) * 64 + look + 32) * 1000 + mouth * 10 + dots;
-    if (key != lastKey || seq != lastSeq || sig != lastSignal || lvl != lastLevel) {
-      drawFace(f, blink, mouth, dots, look, notice, level);
+    uint32_t heardNow = f == FACE_HEARD ? heardSeq : 0;
+    if (key != lastKey || seq != lastSeq || sig != lastSignal || lvl != lastLevel ||
+        heardNow != lastHeard || heardScroll != lastScroll) {
+      drawFace(f, blink, mouth, dots, look, notice, level, heardScroll);
+      lastHeard = heardNow;
+      lastScroll = heardScroll;
       lastKey = key;
       lastSeq = seq;
       lastSignal = sig;
@@ -1052,16 +1184,44 @@ void startAccessPoint() {
   Serial.println("Wi-Fi: join it from the PC and run stt_server.py there.");
 }
 
-// The address to send recordings to: STT_URL as it is, or in access point mode,
-// STT_URL with the host swapped for the PC that joined Happy's network.
-String serverUrl() {
-  if (!apMode) return STT_URL;
-  String url = STT_URL;
-  int hostStart = url.indexOf("://");
+// The host part of STT_URL: where it starts and ends.
+void urlHostSpan(const String& url, int& hostStart, int& hostEnd) {
+  hostStart = url.indexOf("://");
   hostStart = hostStart < 0 ? 0 : hostStart + 3;
-  int hostEnd = hostStart;
+  hostEnd = hostStart;
   while (hostEnd < (int)url.length() && url[hostEnd] != ':' && url[hostEnd] != '/') hostEnd++;
-  return url.substring(0, hostStart) + IPAddress(apClientIp).toString() + url.substring(hostEnd);
+}
+
+// The PC's address when STT_URL uses its name (e.g. http://MSI.local:8000/talk), found with
+// mDNS. Cleared when a request fails, so a PC that got a new address is looked up again.
+IPAddress serverIp;
+
+// The address to send recordings to: STT_URL as it is; with a .local name, the address the
+// name stands for; in access point mode, the PC that joined Happy's network.
+String serverUrl() {
+  String url = STT_URL;
+  int hostStart, hostEnd;
+  urlHostSpan(url, hostStart, hostEnd);
+  IPAddress ip;
+  if (apMode) {
+    ip = IPAddress(apClientIp);
+  } else {
+    String host = url.substring(hostStart, hostEnd);
+    if (!host.endsWith(".local")) return url;
+    if (serverIp == IPAddress()) {
+      static bool mdnsStarted = false;
+      if (!mdnsStarted) mdnsStarted = MDNS.begin("happy");
+      String name = host.substring(0, host.length() - 6);   // without ".local"
+      for (int i = 0; i < 3 && serverIp == IPAddress(); i++) serverIp = MDNS.queryHost(name, 2000);
+      if (serverIp == IPAddress()) {
+        Serial.printf("Wi-Fi: can't find %s - is the PC on, and its network set to Private?\n", host.c_str());
+        return url;              // HTTPClient tries the name itself and reports the failure
+      }
+      Serial.printf("Wi-Fi: %s is %s\n", host.c_str(), serverIp.toString().c_str());
+    }
+    ip = serverIp;
+  }
+  return url.substring(0, hostStart) + ip.toString() + url.substring(hostEnd);
 }
 
 // Joins the router. If that doesn't work within ROUTER_WAIT_MS, Happy starts its own network.
@@ -1074,6 +1234,10 @@ void connectWifi() {
   WiFi.setHostname("Happy");  // name shown in the router's client list; must come before WiFi.mode()
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
+  // Mesh (e.g. Deco): several access points share one SSID. The default fast scan joins the
+  // first one it hears; scan all channels and join the one with the strongest signal instead.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   unsigned long t0 = millis();
   while (WiFi.status() != WL_CONNECTED) {
@@ -1089,8 +1253,69 @@ void connectWifi() {
       return;
     }
   }
-  Serial.printf("\nWi-Fi: connected, IP %s\n", WiFi.localIP().toString().c_str());
+  Serial.printf("\nWi-Fi: connected, IP %s, access point %s (channel %d, %d dBm)\n",
+                WiFi.localIP().toString().c_str(), WiFi.BSSIDstr().c_str(),
+                WiFi.channel(), WiFi.RSSI());
   face = FACE_IDLE;
+}
+
+// Held while Happy talks to the PC, and while roaming, so a switch never cuts off a request.
+SemaphoreHandle_t wifiLock = nullptr;
+
+// Scans for the same network name and moves to a clearly stronger access point, if there is one.
+// Returns true if Happy switched.
+bool roamToStrongerAp() {
+  int current = WiFi.RSSI();
+  String currentBssid = WiFi.BSSIDstr();
+  Serial.printf("Wi-Fi: weak signal (%d dBm), looking for a closer access point...\n", current);
+  int found = WiFi.scanNetworks(false, false, false, 120);   // ~120 ms per channel, stays connected
+  int best = -1;
+  for (int i = 0; i < found; i++) {
+    if (WiFi.SSID(i) != WIFI_SSID || WiFi.BSSIDstr(i) == currentBssid) continue;
+    if (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best)) best = i;
+  }
+  if (best < 0 || WiFi.RSSI(best) < current + ROAM_BETTER_DB) {
+    Serial.println("Wi-Fi: no stronger access point, staying.");
+    WiFi.scanDelete();
+    return false;
+  }
+  uint8_t bssid[6];
+  memcpy(bssid, WiFi.BSSID(best), 6);
+  int channel = WiFi.channel(best);
+  Serial.printf("Wi-Fi: switching to %s (channel %d, %d dBm)\n",
+                WiFi.BSSIDstr(best).c_str(), channel, WiFi.RSSI(best));
+  WiFi.scanDelete();
+  WiFi.begin(WIFI_SSID, WIFI_PASS, channel, bssid);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(100);
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Wi-Fi: that access point didn't answer, joining the strongest one again");
+    WiFi.begin(WIFI_SSID, WIFI_PASS);   // falls back to the scan-and-pick-strongest join
+    t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(100);
+  }
+  if (WiFi.status() == WL_CONNECTED)
+    Serial.printf("Wi-Fi: now on %s (channel %d, %d dBm)\n",
+                  WiFi.BSSIDstr().c_str(), WiFi.channel(), WiFi.RSSI());
+  return true;
+}
+
+// Runs in the background: watches the signal, roams when it stays weak.
+void wifiTask(void*) {
+  unsigned long nextScanAt = 0;
+  int weakCount = 0;
+  while (true) {
+    vTaskDelay(pdMS_TO_TICKS(ROAM_CHECK_MS / 3));
+    if (apMode || WiFi.status() != WL_CONNECTED) { weakCount = 0; continue; }
+    // three weak readings in a row (~ROAM_CHECK_MS), so one dip doesn't start a scan
+    weakCount = WiFi.RSSI() < ROAM_WEAK_DBM ? weakCount + 1 : 0;
+    if (weakCount < 3 || (long)(millis() - nextScanAt) < 0) continue;
+    if (xSemaphoreTake(wifiLock, 0) != pdTRUE) continue;   // busy talking: try again later
+    bool switched = roamToStrongerAp();
+    xSemaphoreGive(wifiLock);
+    weakCount = 0;
+    nextScanAt = millis() + (switched ? ROAM_CHECK_MS : ROAM_BACKOFF_MS);
+  }
 }
 
 // Reads one block from the mic as 16-bit mono into `out`. Returns the sample count;
@@ -1361,7 +1586,15 @@ void playReply(size_t bytes) {
 
 // Sends the recording. needName = the server should only answer if it hears "Happy".
 // Returns true if Happy answered.
+bool talkToHappyLocked(size_t samples, bool needName);
 bool talkToHappy(size_t samples, bool needName) {
+  xSemaphoreTake(wifiLock, portMAX_DELAY);   // waits if a roam is in progress
+  bool answered = talkToHappyLocked(samples, needName);
+  xSemaphoreGive(wifiLock);
+  return answered;
+}
+
+bool talkToHappyLocked(size_t samples, bool needName) {
   connectWifi();
   if (apMode && apClientIp == 0) {
     Serial.printf("No computer has joined \"%s\" yet - nobody to send this to.\n", AP_SSID);
@@ -1403,14 +1636,18 @@ bool talkToHappy(size_t samples, bool needName) {
     Serial.printf("HTTP error %d: %s\n", code, http.errorToString(code).c_str());
     // -1/-3 (can't connect / upload cut off) with a weak signal = Wi-Fi range, not the server
     if (!apMode) Serial.printf("Wi-Fi signal: %d dBm (below -75 is weak)\n", WiFi.RSSI());
+    if (code < 0) serverIp = IPAddress();   // look the PC's name up again next time
     http.end();
     face = FACE_SAD;
     delay(1500);                 // show the sad face for a moment
     face = restingFace();
     return false;
   }
-  Serial.printf("You:   %s\n", urlDecode(http.header("X-Happy-Text")).c_str());
-  if (http.header("X-Happy-Ignored") == "1") {
+  String heard = urlDecode(http.header("X-Happy-Text"));
+  Serial.printf("You:   %s\n", heard.c_str());
+  bool ignored = http.header("X-Happy-Ignored") == "1";
+  if (heard.length()) addHeard(heard, !ignored);   // "show what you hear": yellow = a prompt
+  if (ignored) {
     Serial.println("(not talking to Happy - say \"Happy\" to wake it)");
     http.end();
     face = restingFace();        // it wasn't for Happy: the head never turned
@@ -1440,6 +1677,19 @@ bool talkToHappy(size_t samples, bool needName) {
   if (show == "level" || show == "hide_level") {
     levelShown = show == "level";
     Serial.println(levelShown ? "Level bars: on" : "Level bars: off");
+  }
+
+  // "Happy, show / hide what you hear": the heard text instead of the face, or the face again.
+  if (show == "hear" || show == "hide_hear") {
+    heardShown = show == "hear";
+    Serial.println(heardShown ? "Heard text: on" : "Heard text: off");
+  }
+  // "Happy, clear screen" / "hide all": everything off, the plain face again (the settings list
+  // goes too, as showSettings is false)
+  if (show == "clear") {
+    heardShown = signalShown = levelShown = false;
+    noticeUntil = millis();
+    Serial.println("Display cleared: heard text, bars and notice off");
   }
 
   // download the whole answer first, then play it (no gaps if Wi-Fi stutters)
@@ -1495,7 +1745,9 @@ void setup() {
     Serial.println("Amp I2S init failed"); while (true) delay(1000);
   }
 
+  wifiLock = xSemaphoreCreateMutex();
   connectWifi();
+  xTaskCreatePinnedToCore(wifiTask, "wifi", 4096, nullptr, 1, nullptr, 0);
 
   if (USE_SERVOS) Serial.println("Ready. Say \"Happy, ...\" (BOOT push-to-talk is off: servo 3 uses GPIO 0).");
   else if (HANDS_FREE) Serial.println("Ready. Say \"Happy, ...\" (or hold BOOT, talk, release).");

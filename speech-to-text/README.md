@@ -447,6 +447,14 @@ before it speaks. So "Is this quieter?" already plays at the new volume.
   higher of `wake_level` and 3x the room's noise). Handy for tuning `wake_level`. The bars drop
   while Happy thinks or speaks (the mic isn't read then). "Happy, hide level" removes them. With
   the signal bars up too, the level bars sit just above them
+- What Happy hears: "Happy, show what you hear" replaces the face with a scrolling log of what
+  Whisper heard, newest at the bottom (new text scrolls in from below). White = ignored (no
+  "Happy" in it), yellow = taken as a prompt. It stays up, also while Happy speaks, until "Happy,
+  hide what you hear". The log is kept while hidden (last 32 lines), so it also shows what was
+  heard just before. Skips the AI too
+- Back to the plain face: "Happy, clear screen" (or "clear the display") or "Happy, hide all" (or
+  "hide everything") hides all of the above at once: heard text, settings list, signal and level
+  bars, and the settings-change notice. Skips the AI too
 - Every change also shows on the bottom line of the display for 30 seconds (`NOTICE_MS`), e.g.
   `volume 70 -> 50` (name in cyan, values in orange), or `settings reset`. Not while the settings
   list is up, as that shows the new value itself
