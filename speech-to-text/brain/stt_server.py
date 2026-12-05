@@ -695,8 +695,9 @@ def tts_pipeline(voice: str):
     lang = voice[0]
     if lang not in tts:
         from kokoro import KPipeline   # imported here so --no-tts works without Kokoro installed
-        print(f"Loading Kokoro for voice '{voice}' ...")
-        tts[lang] = KPipeline(lang_code=lang, repo_id="hexgrad/Kokoro-82M")
+        print(f"Loading Kokoro for voice '{voice}' on cpu ...")
+        # On the CPU: the small model is fast enough there, and the graphics memory stays free for the LLM.
+        tts[lang] = KPipeline(lang_code=lang, repo_id="hexgrad/Kokoro-82M", device="cpu")
     return tts[lang]
 
 
@@ -1014,7 +1015,17 @@ def main():
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Loading Whisper '{args.model}' on {device} ...")
-    model = whisper.load_model(args.model, device=device)
+    model = whisper.load_model(args.model, device="cpu")
+    if device == "cuda":
+        # openai-whisper keeps its weights in 32-bit floats even though it computes in 16-bit:
+        # store them in 16-bit to halve its graphics memory (large-v3-turbo: ~3.2 GB -> ~1.6 GB),
+        # leaving more room for the LLM. LayerNorms stay 32-bit: whisper runs them in 32-bit.
+        # Converted on the CPU, so the 32-bit copy never takes graphics memory.
+        for m in model.modules():
+            if not isinstance(m, torch.nn.LayerNorm):
+                for p in m.parameters(recurse=False):
+                    p.data = p.data.half()
+        model = model.to(device)
 
     if not args.no_tts:
         tts = {}

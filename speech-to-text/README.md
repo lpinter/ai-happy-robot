@@ -246,12 +246,18 @@ can't reach the PC either.
 ## Step 8: Program the robot
 
 1. Copy `firmware/stt_client/secrets.example.h` to `robots/happy/secrets.h` (the robot's own
-   folder, see Step 12) and fill in the first three values:
+   folder, see Step 12) and fill in your Wi-Fi networks. Each line is a place name (only a note for you, the robot
+   doesn't use it), the network name, its password, and the address of the PC on that network
+   (your PC's IPv4, path `/talk`):
    ```cpp
-   #define WIFI_SSID "your-wifi"
-   #define WIFI_PASS "your-password"
-   #define STT_URL   "http://192.168.1.50:8000/talk"   // your PC's IPv4, path /talk
+   #define WIFI_LIST { \
+     {"Home",    "home-wifi",    "home-password",  "http://192.168.1.50:8000/talk"}, \
+     {"Friends", "friends-wifi", "their-password", "http://192.168.0.20:8000/talk"}, \
+   }
    ```
+   At start-up Happy looks around and joins the **first network in the list that's in range**, and
+   talks to that line's PC. If it can't join that one within 15 seconds, it tries the next one in
+   range. One line is enough; `""` as the address means "the same as the first line".
    The ESP32-S3 only connects to **2.4 GHz** Wi-Fi.
 2. Plug in USB-C on the **TTL** (right) port and run, in the repository folder:
    ```powershell
@@ -273,23 +279,32 @@ can't reach the PC either.
 
 **Test:** open the **Serial Monitor** at **115200** baud and press **RST** on the board. Expected:
 ```
-Wi-Fi: connecting to your-wifi....
-Wi-Fi: connected, IP 192.168.1.xx
-Ready. Say "Happy, ..." (or hold BOOT, talk, release).
+Wi-Fi: looking for known networks...
+  1. home-wifi                in range
+  2. friends-wifi             -
+Wi-Fi: connecting to home-wifi....
+Wi-Fi: connected to home-wifi, IP 192.168.1.xx, ...
+Wi-Fi: talking to http://192.168.1.50:8000/talk
+Ready. Say "happy, ..." (or hold BOOT, talk, release).
 ```
+Happy picks the network when it starts, so after carrying it somewhere else, press **RST**.
 
 ### No Wi-Fi router? Happy makes its own network
 
-If Happy can't reach the router within 20 seconds, it starts its own Wi-Fi network:
+If Happy can't join any network in its list (15 seconds each), it starts its own Wi-Fi network:
 ```
-Wi-Fi: not connected (status 1: network not found - check the name, and that it is 2.4 GHz).
+Wi-Fi: not connected to home-wifi (status 1: network not found - check the name, and that it is 2.4 GHz).
 Wi-Fi: started Happy's own network "Happy-Robot" (password "happy1234"), Happy's IP 192.168.4.1
 ```
+Until a computer joins, the display shows under the face what to join:
+`Connect computer to` / `Happy-Robot,` / `happy1234` (the robot's `AP_SSID` and `AP_PASS`).
+
 1. On the PC, join the **Happy-Robot** Wi-Fi network (password `happy1234`). Windows warns
    "No internet". That's fine: Whisper, LM Studio and Kokoro all run on the PC.
 2. Make sure `stt_server.py` is running (it already listens on all networks).
 3. The Serial Monitor shows `Wi-Fi: a computer joined Happy's network, IP 192.168.4.2`. From then
-   on Happy sends to that address, using the port and path from `STT_URL`. You don't need to edit it.
+   on Happy sends to that address, using the port and path from the first line of `WIFI_LIST`.
+   You don't need to edit it.
 
 To change the network name or password, add `AP_SSID` and `AP_PASS` to the robot's `secrets.h` (see
 `secrets.example.h`). The password needs at least 8 characters. Happy stays on its own network
@@ -330,12 +345,36 @@ sketch shows Happy's face while you talk:
 
 | Face | When |
 |------|------|
-| Eyes closed | Connecting to Wi-Fi |
+| The Wi-Fi list | Connecting: the networks of `WIFI_LIST`, the one being tried in yellow, the others in range in white, the ones not in range in grey. Red with `Network found, wrong password`: the network is there but refused the password in `secrets.h`; after 3 s Happy tries the next one |
 | Smile, blinking | Waiting for you to talk |
 | Big eyes, lips slightly parted | Listening (recording) |
 | Eyes looking up, "..." | Thinking: the PC is running Whisper, Gemma and Kokoro |
 | Two lips that part with the sound | Speaking |
-| Frown | The PC didn't answer (`HTTP error ...`), shown for 1.5 s |
+| Frown | The PC didn't answer (`HTTP error ...`), shown for 1.5 s, with the reason in red below (see next table) |
+
+**Connection problems** are always shown in red. Joining a Wi-Fi network: on the Wi-Fi screen
+for 3 seconds, with that network in red, before the next one is tried. Talking to the PC: under
+the face, until an answer comes through again. The Serial Monitor prints the same (`Problem: ...`).
+
+| Display | Meaning and fix |
+|---------|-----------------|
+| `Network found, wrong password` | The router refused the password twice: fix it in the robot's `secrets.h` (`wrong password?` = refused once, then no answer) |
+| `Network not found (or 5 GHz only)` | Not in range, a typo in the name, or a 5 GHz-only network (the ESP32 needs 2.4 GHz) |
+| `Network found, its security unsupported` | E.g. a WPA3-only network: allow WPA2/WPA3 mixed on the router |
+| `Network found, needs a user login` | Enterprise Wi-Fi (user name + password, e.g. at a company) doesn't work; use a phone hotspot |
+| `Network found, router is full` | Too many devices on that access point |
+| `Network found, signal too weak` | Move the robot closer to the router |
+| `Joined, but got no IP address` | The router's DHCP didn't hand out an address |
+| `Network found, no answer` | The router didn't let the robot in, for no reason it said |
+| `Can't find the PC` + name | The `.local` name in `WIFI_LIST` didn't answer: PC off, or its network isn't set to Private |
+| `PC doesn't answer: server off? firewall?` | `stt_server.py` isn't running, or the firewall rule from Step 7 is missing |
+| `No internet, or server name unknown` | Away from home: the hotspot has no internet, or the address in `WIFI_LIST` has a typo |
+| `Can't connect to the server (https)` | The server's name is known but the HTTPS connection failed |
+| `Tunnel can't reach the PC: is it on?` | Cloudflare works, but the PC (or cloudflared, or `stt_server.py`) is off |
+| `Server refused: wrong HAPPY_KEY` | `HAPPY_KEY` doesn't match `brain/happy_key.txt` (or the Cloudflare Access token is wrong) |
+| `No answer in 60 s: PC busy or too slow` | The PC is still loading the models, or too slow |
+| `Connection lost: Wi-Fi signal weak?` | The connection broke while sending or receiving |
+| `Wrong server path: url must end in /talk` | Fix the address in `WIFI_LIST` |
 
 The face runs in its own task, so it doesn't slow down listening or speaking. Without a display,
 set `SHOW_FACE = false` at the top of the face section.
@@ -456,7 +495,10 @@ before it speaks. So "Is this quieter?" already plays at the new volume.
 - Wi-Fi signal: "Happy, show signal" (or "show wifi signal") puts 10 bars along the bottom of the
   display, measured again every second: red = weak (below -75 dBm), yellow = ok, green = good
   (-60 dBm and up). They stay over every face until "Happy, hide signal" (or "hide wifi signal").
-  This one skips the AI too. On Happy's own network (no router) all bars stay grey
+  This one skips the AI too. On Happy's own network (no router) all bars stay grey.
+  The bars also come up by themselves, labelled `Weak Wi-Fi signal`, when the signal stays weak
+  (red, below -75 dBm) for 3 seconds, and go away once it has been good (green, -60 dBm or
+  better) for a whole minute (`WEAK_SHOW_MS`, `GOOD_HIDE_MS`)
 - Mic level: "Happy, show level" (or "show voice level", "show sound level") puts 10 bars at the
   bottom showing how loud the mic hears it, updated 10 times a second (log scale, `LEVEL_BAR_MIN`
   to `LEVEL_BAR_MAX`). Red = quiet enough to count as silence, yellow = keeps a recording going,
@@ -532,7 +574,7 @@ Take Happy to work, connect it to your phone's hotspot, and it still uses the PC
 
 ```
  Happy ── phone hotspot ── internet ──► Cloudflare ──► cloudflared on the PC ──► stt_server.py
-          (WIFI2_SSID)                 https://robots.example.org  (tunnel, outgoing)    localhost:8000
+         (in WIFI_LIST)                https://robots.example.org  (tunnel, outgoing)    localhost:8000
 ```
 
 `cloudflared` on the PC opens an **outgoing** connection to Cloudflare, and Cloudflare sends the
@@ -543,7 +585,7 @@ below.
 
 What you need:
 - A domain whose DNS can move to Cloudflare (the free plan is enough). It can stay registered
-  at Namecheap or wherever it is now; only its nameservers change.
+  at YOUR REGISTRAR or wherever it is now; only its nameservers change.
 - The home PC switched on, not asleep, and logged on (the Happy Brain task from Step 10 starts at logon).
   Set **Settings → System → Power → Sleep** to **Never** while plugged in.
 
@@ -551,7 +593,7 @@ What you need:
 
 Your website and email keep working **only if every DNS record is copied**, so go slowly here.
 
-1. Write down the records you have now. They're at your registrar (Namecheap: Domain List →
+1. Write down the records you have now. They're at your registrar (YOUR REGISTRAR: Domain List →
    **Manage** → **Advanced DNS**), or wherever its nameservers point (e.g. a Lightsail DNS zone:
    Lightsail → **Domains & DNS**). Typical ones: `A @` → the web server's IP, `CNAME www`,
    `MX` and `TXT` records for email.
@@ -560,7 +602,7 @@ Your website and email keep working **only if every DNS record is copied**, so g
 3. Cloudflare imports the records it finds. Compare them with your list and add any missing ones.
    For the existing records (website, email) set **Proxy status** to **DNS only** (grey cloud), so
    they behave exactly as before.
-4. Cloudflare shows two nameservers (e.g. `xxx.ns.cloudflare.com`). At Namecheap: Domain List →
+4. Cloudflare shows two nameservers (e.g. `xxx.ns.cloudflare.com`). At YOUR REGISTRAR: Domain List →
    **Manage** → **Nameservers** → **Custom DNS**, enter the two, and save.
 5. Wait until Cloudflare emails you that the domain is **Active** (minutes, sometimes a few hours).
 
@@ -615,30 +657,38 @@ second one returns Happy's answer.
 
 ### 11.4 Tell the robot
 
-Add these to the robot's `secrets.h` (`robots/happy/secrets.h`, see `secrets.example.h`), with
-the key from `happy_key.txt`:
+In the robot's `secrets.h` (`robots/happy/secrets.h`, see `secrets.example.h`), add the hotspot
+to `WIFI_LIST` with the tunnel's address, and add the key from `happy_key.txt`:
 ```cpp
-#define WIFI2_SSID     "your-phone-hotspot"
-#define WIFI2_PASS     "hotspot-password"
-#define STT_URL_REMOTE "https://robots.example.org/talk"
-#define HAPPY_KEY      "the-key-from-happy_key.txt"
+#define WIFI_LIST { \
+  {"Home",  "home-wifi",          "home-password",    "http://192.168.1.50:8000/talk"}, \
+  {"Phone", "your-phone-hotspot", "hotspot-password", "https://robots.example.org/talk"}, \
+}
+#define HAPPY_KEY "the-key-from-happy_key.txt"
 ```
 Upload again with `make upload happy` (it uses the partition scheme from Step 8: the HTTPS code
 needs the room).
 
-At start-up Happy looks around: if the home network (`WIFI_SSID`) is in range, it uses it and
-`STT_URL`, as before. If only `WIFI2_SSID` is in range, it joins that and sends everything to
-`STT_URL_REMOTE`. Happy decides when it connects, so after moving it, press **RST**.
+Keep the home network first: when it's in range Happy uses it and talks to the PC directly. Only
+when it isn't does Happy join the hotspot and go through the internet. Happy decides when it
+connects, so after moving it, press **RST**.
 
 The hotspot must offer **2.4 GHz**: on an iPhone turn on **Maximize Compatibility** (Settings →
 Personal Hotspot); on Android set the hotspot's **AP band** to **2.4 GHz**.
 
+An iPhone only shows its hotspot while the **Personal Hotspot screen is open** (or a device is
+already on it): keep that screen open on the phone while Happy starts. If the list shows the
+hotspot with `-` (not in range), that's usually why.
+
 **Test:** turn on the hotspot, take Happy out of range of the home Wi-Fi (or turn the home Wi-Fi
 off for a moment), and press **RST**. Expected in the Serial Monitor:
 ```
-Wi-Fi: away from home, using your-phone-hotspot and https://robots.example.org/talk
+Wi-Fi: looking for known networks...
+  1. home-wifi                -
+  2. your-phone-hotspot       in range
 Wi-Fi: connecting to your-phone-hotspot....
-Wi-Fi: connected, IP 172.20.10.2, ...
+Wi-Fi: connected to your-phone-hotspot, IP 172.20.10.2, ...
+Wi-Fi: talking to https://robots.example.org/talk
 ```
 Then talk to it as usual. Each answer takes 1–3 seconds longer than at home (the audio goes
 over mobile data both ways), and uses roughly 0.5–1 MB of data.
@@ -767,22 +817,22 @@ curl.exe "http://localhost:8000/memory?robot=furby"
 | `Unable to connect` on port 1234 | LM Studio's server isn't running: Step 4 |
 | `"reply": ""` and `llm_error` in the JSON | Same: LM Studio's server isn't running, or the model name is wrong (`--lm-model`) |
 | `Port 8000 is busy` | Another copy is running (often the autostart task). Stop it as in Step 10 |
-| ESP32: `HTTP error -1` (connection refused) | Wrong PC IP in `STT_URL`, the firewall rule from Step 7 is missing, or the server isn't running |
+| ESP32: `HTTP error -1` (connection refused) | Wrong PC address in `WIFI_LIST` (the serial monitor shows the address it used), the firewall rule from Step 7 is missing, or the server isn't running |
 | ESP32: `HTTP error -11` (read timeout) | The PC is too slow or the model is still loading. Try again, or use `--model base.en` |
 | ESP32 stuck on `Wi-Fi: connecting....` | Wrong Wi-Fi name or password, or a 5 GHz-only network |
-| ESP32 starts `Happy-Robot` although the router is on | Same as above: it couldn't join the router within 20 s. Fix the robot's `secrets.h`, upload again and press RST |
+| ESP32 starts `Happy-Robot` although the router is on | Same as above: it couldn't join any network in `WIFI_LIST` (15 s each). Fix the robot's `secrets.h`, upload again and press RST |
 | `No computer has joined "Happy-Robot" yet` | Join the Happy-Robot Wi-Fi from the PC first |
 | On Happy-Robot: `HTTP error -1` | The firewall rule from Step 7 is missing, or the server isn't running |
 | `No PSRAM!` | Tools → PSRAM → **OPI PSRAM**, then upload again |
 | `Sketch too big` when compiling | Tools → Partition Scheme → **16M Flash (3MB APP/9.9MB FATFS)** (Step 8) |
 | Away from home: `HTTP error 403` | `HAPPY_KEY` in `secrets.h` doesn't match `brain/happy_key.txt`, or the key file is missing (the server log says which). With Cloudflare Access: check the service token |
 | Away from home: `HTTP error 502` or `530` | Cloudflare can't reach the PC: it's off or asleep, the cloudflared service isn't running, or `stt_server.py` isn't |
-| Away from home: `HTTP error -1` | No internet on the hotspot, a typo in `STT_URL_REMOTE`, or the domain's DNS isn't active on Cloudflare yet |
+| Away from home: `HTTP error -1` | No internet on the hotspot, a typo in the hotspot's address in `WIFI_LIST`, or the domain's DNS isn't active on Cloudflare yet |
 | Furby answers like Happy, or knows what you told Happy | It was uploaded with Happy's settings: `make upload furby`. Check `Robot: furby` at start-up and `[furby ...]` in the server log |
 | Furby never answers in hands-free mode | Whisper writes its name differently: look at the `you    :` lines in the log and add that spelling to `wake_words` in `robots/furby/robot.json` |
 | `No secrets.h` when compiling | Upload with `make upload <robot>`, not plain `arduino-cli compile`; in the Arduino IDE copy the robot's `secrets.h` next to the sketch first |
 | `make upload`: `secrets.h says ROBOT_NAME ...` | Set `#define ROBOT_NAME` in that folder's `secrets.h` to the folder name |
-| Happy uses the home network although you're away | It found `WIFI_SSID` at start-up. Press **RST** where only the hotspot is in range |
+| Happy uses the wrong network | It takes the first network in `WIFI_LIST` that is in range when it starts: change the order, or press **RST** where the right one is the first in range. The serial monitor lists what it found |
 | `You:` is empty / `peak` near 0 | Mic wiring (SD on GPIO 1, L/R to GND) or set `MIC_SLOT = 1` |
 | Whisper gets the words wrong | Play `last_recording.wav` and tune `GAIN_SHIFT`; speak 20–30 cm from the mic |
 | Answers are slow | Gemma and Whisper share the GPU. Use `--model small` (or `base.en`) or a smaller Gemma |

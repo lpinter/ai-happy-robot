@@ -8,10 +8,10 @@
 // the PC's stt_server.py /talk. The PC runs Whisper -> Gemma -> Kokoro and sends
 // back Happy's spoken answer, which plays on the MAX98357A (same pins as amp_test).
 // What you said and Happy's answer are also printed on the Serial Monitor (115200).
-// Away from home: when the home Wi-Fi isn't in range, Happy joins a second network (WIFI2_SSID, e.g.
-// a phone hotspot) and reaches the home PC over the internet at STT_URL_REMOTE (HTTPS, through a
-// Cloudflare Tunnel), sending the secret HAPPY_KEY with every request.
-// No router? After ROUTER_WAIT_MS Happy starts its own Wi-Fi network (AP_SSID). Join it from
+// Several Wi-Fi networks (WIFI_LIST in secrets.h): Happy joins the first one in the list that's in
+// range, and talks to that network's PC address. Away from home (e.g. a phone hotspot) that can be
+// the home PC over the internet (HTTPS, through a Cloudflare Tunnel), with the secret HAPPY_KEY.
+// No network works? Happy starts its own Wi-Fi network (AP_SSID). Join it from
 // the PC and Happy talks to that PC directly; everything runs on the PC, so no internet is needed.
 // The 1.5" SSD1351 OLED (same pins and driver code as firmware/tests/oled_face) shows Happy's
 // face: it blinks while waiting, opens its eyes wide while listening, looks up while thinking,
@@ -86,7 +86,16 @@
 #ifndef ROBOT_NAME
 #define ROBOT_NAME "happy"
 #endif
-// Away from home (see secrets.example.h): a second Wi-Fi network and the PC's internet address.
+// The Wi-Fi networks Happy knows, in order of preference, each with the address of the PC to talk to
+// there (see secrets.example.h): WIFI_LIST = { {"place", "name", "password", "url"}, ... }. Happy
+// looks around and joins the first one in the list that's in range. url "" = the first network's url.
+// place is only a note for you (where that network is); the sketch doesn't use it.
+// Older secrets.h files without WIFI_LIST: WIFI_SSID/WIFI_PASS/STT_URL, then optionally
+// WIFI2_SSID/WIFI2_PASS/STT_URL_REMOTE, make the same list.
+struct WifiNet { const char* place; const char* ssid; const char* pass; const char* url; };
+#ifdef WIFI_LIST
+const WifiNet WIFI_NETS[] = WIFI_LIST;
+#else
 #ifndef WIFI2_SSID
 #define WIFI2_SSID ""
 #endif
@@ -96,10 +105,14 @@
 #ifndef STT_URL_REMOTE
 #define STT_URL_REMOTE ""
 #endif
+const WifiNet WIFI_NETS[] = { {"", WIFI_SSID, WIFI_PASS, STT_URL}, {"", WIFI2_SSID, WIFI2_PASS, STT_URL_REMOTE} };
+#endif
+const int WIFI_NET_COUNT = sizeof(WIFI_NETS) / sizeof(WIFI_NETS[0]);
 #ifndef HAPPY_KEY
 #define HAPPY_KEY ""
 #endif
-const unsigned long ROUTER_WAIT_MS = 20000;   // how long to try the router before making Happy's own network
+const unsigned long ROUTER_WAIT_MS = 15000;   // how long to try each network before the next one (and in
+                                              // the end Happy's own network)
 
 // Roaming (mesh Wi-Fi such as Deco): the ESP32 stays on the access point it joined, even when
 // Happy is carried next to another one. When the signal stays weak, look for a stronger one.
@@ -202,7 +215,9 @@ const uint16_t TEXT  = 0xFFFF;   // white
 // until Happy knows you talked to it (the server's answer comes back, just before it speaks):
 // listening, thinking, errors and talk without "Happy" all keep the list up
 // FACE_HEARD = "Happy, show what you hear": the heard text instead of the face (see "heard text" below)
-enum Face { FACE_SLEEP, FACE_IDLE, FACE_LISTEN, FACE_THINK, FACE_SPEAK, FACE_SAD, FACE_SETTINGS, FACE_HEARD };
+// FACE_WIFI = connecting: the known Wi-Fi networks, the one being tried in yellow (see connectWifi)
+enum Face { FACE_SLEEP, FACE_IDLE, FACE_LISTEN, FACE_THINK, FACE_SPEAK, FACE_SAD, FACE_SETTINGS, FACE_HEARD,
+            FACE_WIFI };
 volatile Face face = FACE_SLEEP; // set by the main loop, drawn by faceTask
 volatile float mouthOpen = 0;    // 0..1, how loud Happy is speaking right now
 volatile bool settingsShown = false;   // the settings list is up; faceTask shows it for every face but FACE_SPEAK
@@ -223,8 +238,14 @@ const int SIGNAL_DBM_EMPTY = -90;      // this weak (or weaker) = 0 bars
 const int SIGNAL_DBM_FULL  = -40;      // this strong (or stronger) = 10 bars
 const int SIGNAL_DBM_OK    = -75;      // below this = weak (red), the same limit the Serial Monitor warns at
 const int SIGNAL_DBM_GOOD  = -60;      // from this up = good (green); in between = ok (yellow)
-volatile bool signalShown = false;
+volatile bool signalShown = false;     // asked for by voice
 volatile int  signalDbm = 0;           // latest reading (0 = not connected to a router), set by faceTask
+// The bars also come up by themselves when the signal is weak (below SIGNAL_DBM_OK) for WEAK_SHOW_MS,
+// and go away again once it has been good (SIGNAL_DBM_GOOD or better) for GOOD_HIDE_MS in a row.
+const unsigned long WEAK_SHOW_MS = 3000;    // one short dip doesn't count
+const unsigned long GOOD_HIDE_MS = 60000;
+volatile bool signalAuto = false;      // shown because the signal is weak
+bool signalBarsUp() { return signalShown || signalAuto; }
 extern volatile bool apMode;           // defined with the Wi-Fi code below
 
 // "Happy, show (voice/sound) level": 10 bars show how loud the mic hears it, the loudest moment of
@@ -244,7 +265,7 @@ extern volatile float wakeLevelNow;    // settings, defined below
 // level. Each row is 16 px: a 1 px gap, the 8 px label, a 1 px gap, room for the level's threshold
 // tick (2 px), a 1 px gap and the 3 px bars.
 const int BAR_ROW_H = 16;
-int barRows() { return (signalShown ? 1 : 0) + (levelShown ? 1 : 0); }
+int barRows() { return (signalBarsUp() ? 1 : 0) + (levelShown ? 1 : 0); }
 int barsTop() { return 128 - BAR_ROW_H * barRows(); }   // the first row the bars use (128 = none)
 
 // Heard text. "Happy, show what you hear": instead of the face, the display shows what Whisper
@@ -265,6 +286,55 @@ volatile uint32_t heardSeq = 0;          // +1 per utterance, so faceTask redraw
 int heardAdded = 0;                      // px of new text faceTask hasn't scrolled in yet
 volatile bool heardShown = false;
 portMUX_TYPE heardMux = portMUX_INITIALIZER_UNLOCKED;
+
+// The Wi-Fi screen while Happy connects: the networks of WIFI_LIST, one per row. Yellow = the one
+// being tried now, white = in range, grey = not in range (or not looked for yet). Set by connectWifi.
+// Red = joining it failed; the problem (e.g. "Network found, wrong password") shows at the bottom
+// for PROBLEM_SHOW_MS before the next network is tried.
+const uint16_t WIFI_TRYING  = 0xFFE0;    // yellow
+const uint16_t WIFI_MISSING = 0x8410;    // grey
+const uint16_t PROBLEM_RED  = 0xF800;    // red
+const unsigned long PROBLEM_SHOW_MS = 3000;
+volatile bool     wifiScanning = false;  // looking around for the known networks
+volatile int      wifiTrying   = -1;     // the entry of WIFI_NETS being joined now (-1 = none)
+volatile uint32_t wifiInRange  = 0;      // bit i = WIFI_NETS[i] was found by the scan
+volatile uint32_t wifiFailed   = 0;      // bit i = joining WIFI_NETS[i] failed (red)
+volatile bool     wifiProblemShown = false; // the Wi-Fi screen shows the problem text
+
+// Connection problems, in two short lines of red text: on the Wi-Fi screen while joining a network
+// fails, and under the face when talking to the PC fails (until an answer comes through again).
+char problemText[2][22] = {"", ""};      // written by setProblem (core 1), drawn by faceTask (core 0)
+volatile bool problemUp = false;         // a PC problem is shown under the face
+volatile uint32_t problemSeq = 0;        // +1 per change, so faceTask redraws
+portMUX_TYPE problemMux = portMUX_INITIALIZER_UNLOCKED;
+
+void setProblem(const char* line1, const char* line2, bool underFace) {
+  portENTER_CRITICAL(&problemMux);
+  snprintf(problemText[0], sizeof(problemText[0]), "%s", line1);
+  snprintf(problemText[1], sizeof(problemText[1]), "%s", line2);
+  problemUp = underFace;
+  problemSeq++;
+  portEXIT_CRITICAL(&problemMux);
+  Serial.printf("Problem: %s %s\n", line1, line2);
+}
+
+void clearProblem() {
+  if (!problemUp) return;
+  problemUp = false;
+  problemSeq++;
+}
+
+int drawText(int x, int y, const char* s, uint16_t c, int scale);   // with the display code below
+
+// The two lines, centred, from y; the copy is taken under the lock (core 1 may be writing).
+void drawProblem(int y) {
+  char lines[2][22];
+  portENTER_CRITICAL(&problemMux);
+  memcpy(lines, problemText, sizeof(lines));
+  portEXIT_CRITICAL(&problemMux);
+  for (int i = 0; i < 2; i++)
+    drawText(max(0, 64 - 3 * (int)strlen(lines[i])), y + 10 * i, lines[i], PROBLEM_RED, 1);
+}
 
 // The face to go back to when Happy isn't busy: the settings list if it's up, else the normal face.
 Face restingFace() { return settingsShown ? FACE_SETTINGS : FACE_IDLE; }
@@ -517,6 +587,32 @@ int drawText(int x, int y, const char* s, uint16_t c, int scale = 1) {
 
 void drawSettingsScreen();       // below SETTINGS[]
 
+// The Wi-Fi screen (FACE_WIFI): a title, the networks in the list's order, and what's happening.
+// dots = 0..3, the animation after the network being tried.
+void drawWifiScreen(int dots) {
+  drawText(34, 2, "Wi-Fi", SMILE, 2);
+  const int top = 24;
+  const int rows = min(WIFI_NET_COUNT, 6);         // room for 6 rows above the two status lines
+  int trying = wifiTrying;
+  uint32_t inRange = wifiInRange, failed = wifiFailed;
+  bool problem = wifiProblemShown;
+  char buf[24];
+  for (int i = 0; i < rows; i++) {
+    if (!strlen(WIFI_NETS[i].ssid)) continue;      // an unused entry (old secrets.h format)
+    uint16_t c = (failed >> i) & 1 ? PROBLEM_RED : i == trying ? WIFI_TRYING : (inRange >> i) & 1 ? TEXT : WIFI_MISSING;
+    snprintf(buf, sizeof(buf), "%d %.19s", i + 1, WIFI_NETS[i].ssid);   // 21 characters fit a row
+    int x = drawText(2, top + i * 12, buf, c);
+    if (i == trying && !problem)
+      for (int d = 0; d < dots && x + 6 * d < 122; d++) drawText(x + 6 * d, top + i * 12, ".", c);
+  }
+  if (problem) {                                   // why the last network failed
+    drawProblem(106);
+    return;
+  }
+  const char* status = wifiScanning ? "Searching..." : trying >= 0 ? "Connecting..." : "";
+  drawText(64 - 3 * (int)strlen(status), 116, status, EYES);
+}
+
 // Adds what Whisper heard to the heard-text log, word-wrapped to the display's width.
 // prompt = Happy took it as meant for it (drawn yellow). The text comes as UTF-8; the font only
 // has ASCII, so curly quotes, dashes and "..." become their plain versions, anything else a '?'.
@@ -631,7 +727,10 @@ uint16_t levelColor(float level) {
 // The bar rows: the signal on the bottom row, the level on the bottom row or just above the signal.
 void drawBarRows(float level) {
   int base = 127;
-  if (signalShown) { drawBars(base, "Wi-Fi signal", signalBars(signalDbm), signalColor(signalDbm)); base -= BAR_ROW_H; }
+  if (signalBarsUp()) {
+    drawBars(base, signalShown ? "Wi-Fi signal" : "Weak Wi-Fi signal", signalBars(signalDbm), signalColor(signalDbm));
+    base -= BAR_ROW_H;
+  }
   if (levelShown)
     drawBars(base, "Sound level", levelBars(level), levelColor(level), constrain(levelBars(levelStartAt()) - 1, 0, 9));
 }
@@ -658,6 +757,27 @@ void drawNotice() {
 // mouth = 0..18 (how open while speaking), dots = 0..3 (thinking animation),
 // look = how many pixels the eyes are moved sideways (toward a sound)
 // level = the mic level for the level bars (if shown), scroll = the heard text's scroll-in (px)
+// Happy's own network is up (no router) and no computer has joined yet: under the face, how to
+// join it. It goes away as soon as a computer joins.
+extern volatile uint32_t apClientIp;   // defined with the Wi-Fi code below
+bool apHintShown(Face f) {
+  return apMode && apClientIp == 0 && f <= FACE_SAD;   // the face screens, not the lists
+}
+void drawApHint() {
+  char buf[24];
+  drawText(7, 100, "Connect computer to", TEXT);
+  snprintf(buf, sizeof(buf), "%.20s,", AP_SSID);
+  drawText(max(0, 64 - 3 * (int)strlen(buf)), 109, buf, EYES);
+  snprintf(buf, sizeof(buf), "%.21s", AP_PASS);
+  drawText(max(0, 64 - 3 * (int)strlen(buf)), 118, buf, SMILE);
+}
+
+// A problem talking to the PC (setProblem): in red under the waiting and the sad face, until an
+// answer comes through again. Not while listening, thinking or speaking (the mouth and dots are there).
+bool problemShown(Face f) {
+  return problemUp && (f == FACE_IDLE || f == FACE_SAD);
+}
+
 void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice, float level, int scroll) {
   memset(fb, 0, sizeof(fb));
   int eyeH = blink ? 2 : 18;
@@ -702,9 +822,18 @@ void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice, fl
       drawHeardScreen(bottom, scroll);
       break;
     }
+    case FACE_WIFI:                                // connecting: the known networks
+      drawWifiScreen(dots);
+      break;
   }
-  if (notice && f != FACE_SETTINGS) drawNotice();
-  drawBarRows(level);
+  if (apHintShown(f)) {
+    drawApHint();                // instead of the notice and the bars, which would sit on top of it
+  } else if (problemShown(f)) {
+    drawProblem(108);            // the same: instead of the notice and the bars
+  } else {
+    if (notice && f != FACE_SETTINGS) drawNotice();
+    drawBarRows(level);
+  }
   oledShow();
 }
 
@@ -724,6 +853,8 @@ void faceTask(void*) {
   uint32_t lastSeq = 0;            // noticeSeq last drawn (0 = no notice on screen)
   int lastSignal = -1000;          // signal reading last drawn (-1000 = bars not on screen)
   unsigned long nextSignalAt = 0;  // when to measure the signal again
+  unsigned long weakSince = 0;     // since when the signal is weak (0 = it isn't)
+  unsigned long goodSince = 0;     // since when the signal is good (0 = it isn't)
   int lastLevel = -1;              // level bars last drawn (bars, colour, tick; -1 = not on screen)
   unsigned long nextLevelAt = 0;   // when to take the next mic level
   float level = 0;                 // the loudest mic block of the last LEVEL_REFRESH_MS
@@ -731,9 +862,13 @@ void faceTask(void*) {
   int heardScroll = 0;             // px the heard text still has to scroll up
   uint32_t lastHeard = 0;          // heardSeq last drawn (0 = heard text not on screen)
   int lastScroll = 0;
+  uint64_t lastWifi = 0;           // the Wi-Fi screen's state last drawn (0 = not on screen)
+  bool lastApHint = false;         // "Connect computer to ..." last drawn
+  uint32_t lastProblem = 0;        // the problem text last drawn (0 = none on screen)
   while (true) {
     Face f = face;
-    if (settingsShown && f != FACE_SPEAK) f = FACE_SETTINGS;   // the list stays until Happy speaks
+    if (f == FACE_WIFI) {}                                     // connecting: always the network list
+    else if (settingsShown && f != FACE_SPEAK) f = FACE_SETTINGS;   // the list stays until Happy speaks
     else if (heardShown) f = FACE_HEARD;                       // the heard text, even while speaking
     unsigned long now = millis();
     portENTER_CRITICAL(&heardMux);                             // new heard text: scroll it in
@@ -745,11 +880,24 @@ void faceTask(void*) {
       heardScroll = min(heardScroll + added, 128);
       if (heardScroll > 0) heardScroll -= min(heardScroll, max(HEARD_SCROLL_PX, heardScroll / 6));
     }
-    if (signalShown && (long)(now - nextSignalAt) >= 0) {      // re-measure once a second
-      signalDbm = (!apMode && WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
+    if ((long)(now - nextSignalAt) >= 0) {                     // measure once a second, always:
+      int dbm = (!apMode && WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;   // a weak signal shows the bars
+      signalDbm = dbm;
       nextSignalAt = now + 1000;
+      bool weak = dbm != 0 && dbm < SIGNAL_DBM_OK;
+      bool good = dbm != 0 && dbm >= SIGNAL_DBM_GOOD;
+      if (!weak) weakSince = 0;
+      else if (!weakSince) weakSince = now;
+      if (!good) goodSince = 0;
+      else if (!goodSince) goodSince = now;
+      if (!signalAuto && weakSince && now - weakSince >= WEAK_SHOW_MS) {
+        signalAuto = true;
+        Serial.printf("Wi-Fi: weak signal (%d dBm) - showing the signal bars\n", dbm);
+      } else if (signalAuto && goodSince && now - goodSince >= GOOD_HIDE_MS) {
+        signalAuto = false;
+        Serial.println("Wi-Fi: the signal has been good for a minute - hiding the signal bars");
+      }
     }
-    if (!signalShown) nextSignalAt = now;                      // measure right away when shown again
     if ((long)(now - nextLevelAt) >= 0) {                      // the loudest moment of the last 1/10 s
       portENTER_CRITICAL(&levelMux);
       level = levelPeak;
@@ -763,7 +911,7 @@ void faceTask(void*) {
       else if (now >= nextBlink) blink = true;
     }
     int mouth = f == FACE_SPEAK ? (int)(mouthOpen * 18) : 0;
-    int dots = f == FACE_THINK ? (now / 300) % 4 : 0;
+    int dots = f == FACE_THINK || f == FACE_WIFI ? (now / 300) % 4 : 0;
 
     // Look toward the last sound. While Happy thinks and answers, it keeps looking at you
     // (the mic isn't read then); GAZE_HOLD_MS after that, the eyes glide back to the middle.
@@ -782,15 +930,24 @@ void faceTask(void*) {
 
     bool notice = (long)(noticeUntil - now) > 0;
     uint32_t seq = notice ? noticeSeq : 0;
-    int sig = signalShown ? signalDbm : -1000;
+    int sig = signalBarsUp() ? signalDbm * 2 + signalShown : -1000;   // the label changes with signalShown
     uint16_t lc = levelColor(level);
     int lvl = levelShown ? (levelBars(level) * 3 + (lc == BAR_GREEN ? 2 : lc == BAR_YELLOW)) * 16
                            + levelBars(levelStartAt()) : -1;
     int key = ((f * 2 + blink) * 64 + look + 32) * 1000 + mouth * 10 + dots;
+    // the Wi-Fi screen also changes with the scan's result and the network being tried
+    uint64_t wifiNow = f == FACE_WIFI ? ((uint64_t)wifiInRange << 32) | ((uint64_t)wifiFailed << 8) |
+                                        ((uint32_t)(wifiTrying + 1) << 2) | (wifiProblemShown << 1) | wifiScanning | 1ull << 63 : 0;
     uint32_t heardNow = f == FACE_HEARD ? heardSeq : 0;
+    // the problem text (on the Wi-Fi screen or under the face): redraw when it changes or comes and goes
+    uint32_t problemNow = (f == FACE_WIFI && wifiProblemShown) || problemShown(f) ? problemSeq * 2 + 1 : 0;
     if (key != lastKey || seq != lastSeq || sig != lastSignal || lvl != lastLevel ||
-        heardNow != lastHeard || heardScroll != lastScroll) {
+        heardNow != lastHeard || heardScroll != lastScroll || wifiNow != lastWifi ||
+        apHintShown(f) != lastApHint || problemNow != lastProblem) {
       drawFace(f, blink, mouth, dots, look, notice, level, heardScroll);
+      lastWifi = wifiNow;
+      lastApHint = apHintShown(f);
+      lastProblem = problemNow;
       lastHeard = heardNow;
       lastScroll = heardScroll;
       lastKey = key;
@@ -1182,13 +1339,32 @@ bool talkPressed() {
 
 // Access point mode: when the router can't be reached, Happy makes its own Wi-Fi network.
 // Join it from the PC; the PC gets an address from Happy (e.g. 192.168.4.2), and Happy sends
-// its recordings to that address, using the port and path from STT_URL.
+// its recordings to that address, using the port and path from the first network's url.
 // Restart Happy to go back to the router.
 volatile bool apMode = false;
 volatile uint32_t apClientIp = 0;   // the last computer that joined Happy's network (0 = none yet)
 
+// Joining a network (see tryNetwork): what the router said. authFails = how many times in a row
+// it refused the password, lastReason = why it last dropped Happy, staJoined = Happy got in
+// (but may still be waiting for an IP address).
+volatile int authFails = 0;
+volatile uint8_t lastReason = 0;
+volatile bool staJoined = false;
+
+bool isAuthReason(uint8_t r) {   // the reasons a wrong password gives (WPA2: the handshake fails, or the auth itself)
+  return r == WIFI_REASON_AUTH_FAIL || r == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+         r == WIFI_REASON_HANDSHAKE_TIMEOUT || r == WIFI_REASON_MIC_FAILURE;
+}
+
 void onApEvent(arduino_event_id_t event, arduino_event_info_t info) {
-  if (event == ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED) {
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    uint8_t r = info.wifi_sta_disconnected.reason;
+    lastReason = r;
+    staJoined = false;
+    authFails = isAuthReason(r) ? authFails + 1 : 0;
+  } else if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+    staJoined = true;
+  } else if (event == ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED) {
     apClientIp = info.wifi_ap_staipassigned.ip.addr;
     Serial.printf("Wi-Fi: a computer joined Happy's network, IP %s\n", IPAddress(apClientIp).toString().c_str());
   } else if (event == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED && WiFi.softAPgetStationNum() == 0) {
@@ -1223,17 +1399,24 @@ void urlHostSpan(const String& url, int& hostStart, int& hostEnd) {
 // mDNS. Cleared when a request fails, so a PC that got a new address is looked up again.
 IPAddress serverIp;
 
-// The Wi-Fi network Happy is on (or trying): the home one, or WIFI2_SSID away from home.
-const char* wifiSsid = WIFI_SSID;
-const char* wifiPass = WIFI_PASS;
-bool awayFromHome() { return strlen(WIFI2_SSID) > 0 && strcmp(wifiSsid, WIFI2_SSID) == 0; }
+// The Wi-Fi network Happy is on (or trying): an entry of WIFI_NETS.
+int wifiNet = 0;
+const char* wifiSsid = WIFI_NETS[0].ssid;
+const char* wifiPass = WIFI_NETS[0].pass;
 
-// The address to send recordings to: STT_URL as it is; with a .local name, the address the
-// name stands for; in access point mode, the PC that joined Happy's network; away from home
-// (on WIFI2_SSID), STT_URL_REMOTE.
+// The PC's url on a network: its own, or the first network's when it has none.
+const char* netUrl(int i) {
+  return strlen(WIFI_NETS[i].url) ? WIFI_NETS[i].url : WIFI_NETS[0].url;
+}
+
+// The address to send recordings to: the url of the network Happy is on; with a .local name,
+// the address the name stands for; in access point mode, the PC that joined Happy's network
+// (with the port and path of the first network's url).
+String lookupFailed;              // the .local name mDNS couldn't find ("" = none)
+
 String serverUrl() {
-  if (!apMode && awayFromHome() && strlen(STT_URL_REMOTE) > 0) return STT_URL_REMOTE;
-  String url = STT_URL;
+  lookupFailed = "";
+  String url = netUrl(apMode ? 0 : wifiNet);
   int hostStart, hostEnd;
   urlHostSpan(url, hostStart, hostEnd);
   IPAddress ip;
@@ -1249,6 +1432,7 @@ String serverUrl() {
       for (int i = 0; i < 3 && serverIp == IPAddress(); i++) serverIp = MDNS.queryHost(name, 2000);
       if (serverIp == IPAddress()) {
         Serial.printf("Wi-Fi: can't find %s - is the PC on, and its network set to Private?\n", host.c_str());
+        lookupFailed = host;     // the display says so if the request fails too
         return url;              // HTTPClient tries the name itself and reports the failure
       }
       Serial.printf("Wi-Fi: %s is %s\n", host.c_str(), serverIp.toString().c_str());
@@ -1258,62 +1442,144 @@ String serverUrl() {
   return url.substring(0, hostStart) + ip.toString() + url.substring(hostEnd);
 }
 
-// With a second network set (WIFI2_SSID): looks around and picks the home network if it's in
-// range, else the second one. Neither in range: the home one (and later Happy's own network).
-void pickNetwork() {
-  wifiSsid = WIFI_SSID;
-  wifiPass = WIFI_PASS;
-  if (strlen(WIFI2_SSID) == 0) return;
-  Serial.println("Wi-Fi: looking for the home network and the second one...");
-  int found = WiFi.scanNetworks();
-  bool home = false, second = false;
-  for (int i = 0; i < found; i++) {
-    home   |= WiFi.SSID(i) == WIFI_SSID;
-    second |= WiFi.SSID(i) == WIFI2_SSID;
-  }
-  WiFi.scanDelete();
-  if (!home && second) {
-    wifiSsid = WIFI2_SSID;
-    wifiPass = WIFI2_PASS;
-    Serial.printf("Wi-Fi: away from home, using %s and %s\n", WIFI2_SSID,
-                  strlen(STT_URL_REMOTE) ? STT_URL_REMOTE : "STT_URL (no STT_URL_REMOTE set!)");
-  }
+// A wrong password: two refusals in a row (one alone can be a weak signal), on a network the scan found.
+const int WRONG_PASS_FAILS = 2;
+const int WEAK_SCAN_DBM = -85;   // a network the scan heard this weakly is probably too far away
+
+// Stops joining a network for good. A plain WiFi.disconnect() isn't enough: the core's
+// auto-reconnect starts the same join again, and the next WiFi.begin() is then refused
+// ("sta is connecting, cannot set config") - Happy would keep trying the old network.
+void stopJoining() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect();
+  for (int i = 0; i < 20 && WiFi.status() != WL_DISCONNECTED && WiFi.status() != WL_IDLE_STATUS; i++) delay(50);
 }
 
-// Joins the router. If that doesn't work within ROUTER_WAIT_MS, Happy starts its own network.
+// Joining WIFI_NETS[i] failed: red in the list, the reason on the screen for PROBLEM_SHOW_MS.
+void networkFailed(int i, const char* line1, const char* line2, const char* hint) {
+  Serial.printf("\nWi-Fi: %s: %s %s - %s (router's last reason: %d)\n", WIFI_NETS[i].ssid, line1, line2, hint, lastReason);
+  stopJoining();
+  if (i < 32) wifiFailed |= 1u << i;
+  setProblem(line1, line2, false);
+  wifiProblemShown = true;
+  delay(PROBLEM_SHOW_MS);        // time to read it
+  wifiProblemShown = false;
+}
+
+// Tries to join WIFI_NETS[i] for up to ROUTER_WAIT_MS. Returns true when connected.
+// inRange / rssi / auth: what the scan saw of it. When it fails, the display says why (networkFailed);
+// the clear cases (wrong password, unsupported security, router full) are given up right away.
+bool tryNetwork(int i, bool inRange, int rssi, wifi_auth_mode_t auth) {
+  wifiNet = i;
+  wifiSsid = WIFI_NETS[i].ssid;
+  wifiPass = WIFI_NETS[i].pass;
+  wifiTrying = i;                // the display shows it in yellow
+  if (inRange && (auth == WIFI_AUTH_WPA2_ENTERPRISE || auth == WIFI_AUTH_WPA3_ENTERPRISE ||
+                  auth == WIFI_AUTH_WPA2_WPA3_ENTERPRISE)) {
+    networkFailed(i, "Network found, needs", "a user login", "enterprise Wi-Fi (user name + password) isn't supported");
+    return false;
+  }
+  stopJoining();                 // whatever join was still going on (see stopJoining)
+  delay(100);                    // its "disconnected" event comes now, not counted against this network
+  Serial.printf("Wi-Fi: connecting to %s", wifiSsid);
+  authFails = 0;
+  lastReason = 0;
+  staJoined = false;
+  WiFi.setAutoReconnect(true);   // retries within ROUTER_WAIT_MS (a refused password is counted twice)
+  WiFi.begin(wifiSsid, wifiPass);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300); Serial.print(".");
+    uint8_t r = lastReason;
+    if (inRange && authFails >= WRONG_PASS_FAILS) {
+      networkFailed(i, "Network found,", "wrong password", "check it in secrets.h");
+      return false;
+    }
+    if (r == WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY || r == WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD) {
+      networkFailed(i, "Network found, its", "security unsupported", "e.g. WPA3-only: allow WPA2 on the router");
+      return false;
+    }
+    if (r == WIFI_REASON_ASSOC_TOOMANY) {
+      networkFailed(i, "Network found,", "router is full", "too many devices on it");
+      return false;
+    }
+    if (millis() - t0 > ROUTER_WAIT_MS) {
+      if (staJoined)
+        networkFailed(i, "Joined, but got", "no IP address", "the router's DHCP didn't answer");
+      else if (!inRange || r == WIFI_REASON_NO_AP_FOUND)
+        networkFailed(i, "Network not found", "(or 5 GHz only)", "check the name; the ESP32 needs 2.4 GHz");
+      else if (rssi < WEAK_SCAN_DBM || r == WIFI_REASON_BEACON_TIMEOUT)
+        networkFailed(i, "Network found,", "signal too weak", "move closer to the router");
+      else if (isAuthReason(r))
+        networkFailed(i, "Network found,", "wrong password?", "check it in secrets.h");
+      else
+        networkFailed(i, "Network found,", "no answer", "the router didn't let Happy in");
+      return false;
+    }
+  }
+  return true;
+}
+
+// Joins the first network of WIFI_NETS that's in range (in the list's order). If none of them
+// works, Happy starts its own network.
 void connectWifi() {
   if (apMode || WiFi.status() == WL_CONNECTED) return;
-  face = FACE_SLEEP;
+  wifiInRange = 0;               // the display lists the networks while Happy connects
+  wifiFailed = 0;
+  wifiTrying = -1;
+  wifiScanning = true;
+  face = FACE_WIFI;
   static bool eventsHooked = false;
   if (!eventsHooked) { WiFi.onEvent(onApEvent); eventsHooked = true; }
   WiFi.setHostname(ROBOT_NAME);  // name shown in the router's client list; must come before WiFi.mode()
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  pickNetwork();
-  Serial.printf("Wi-Fi: connecting to %s", wifiSsid);
   // Mesh (e.g. Deco): several access points share one SSID. The default fast scan joins the
   // first one it hears; scan all channels and join the one with the strongest signal instead.
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-  WiFi.begin(wifiSsid, wifiPass);
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(300); Serial.print(".");
-    if (millis() - t0 > ROUTER_WAIT_MS) {
-      wl_status_t st = WiFi.status();
-      Serial.printf("\nWi-Fi: not connected (status %d: %s).\n", st,
-        st == WL_NO_SSID_AVAIL  ? "network not found - check the name, and that it is 2.4 GHz" :
-        st == WL_CONNECT_FAILED ? "connect failed - check the password" :
-                                  "no answer from the router - wrong password or WPA3-only network?");
-      startAccessPoint();
-      face = FACE_IDLE;
+
+  // which of the known networks are in range
+  Serial.println("Wi-Fi: looking for known networks...");
+  bool inRange[WIFI_NET_COUNT] = {};
+  int rssi[WIFI_NET_COUNT];                              // its strongest access point, dBm
+  wifi_auth_mode_t auth[WIFI_NET_COUNT];                 // its security
+  int seen = 0;
+  int found = WiFi.scanNetworks();
+  for (int i = 0; i < WIFI_NET_COUNT; i++) {
+    rssi[i] = -127;
+    auth[i] = WIFI_AUTH_WPA2_PSK;
+    if (!strlen(WIFI_NETS[i].ssid)) continue;            // an unused entry
+    for (int j = 0; j < found; j++) {
+      if (WiFi.SSID(j) != WIFI_NETS[i].ssid || WiFi.RSSI(j) <= rssi[i]) continue;
+      inRange[i] = true;
+      rssi[i] = WiFi.RSSI(j);
+      auth[i] = WiFi.encryptionType(j);
+    }
+    if (inRange[i]) { seen++; if (i < 32) wifiInRange |= 1u << i; }
+    if (inRange[i]) Serial.printf("  %d. %-24s in range, %d dBm\n", i + 1, WIFI_NETS[i].ssid, rssi[i]);
+    else            Serial.printf("  %d. %-24s -\n", i + 1, WIFI_NETS[i].ssid);
+  }
+  WiFi.scanDelete();
+  wifiScanning = false;
+
+  // the ones in range, in the list's order; none in range (or a hidden network): try them all
+  for (int i = 0; i < WIFI_NET_COUNT; i++) {
+    if (!strlen(WIFI_NETS[i].ssid) || (seen && !inRange[i])) continue;
+    if (tryNetwork(i, inRange[i], rssi[i], auth[i])) {
+      serverIp = IPAddress();     // another network: look the PC's .local name up again
+      Serial.printf("\nWi-Fi: connected to %s, IP %s, access point %s (channel %d, %d dBm)\n",
+                    wifiSsid, WiFi.localIP().toString().c_str(), WiFi.BSSIDstr().c_str(),
+                    WiFi.channel(), WiFi.RSSI());
+      Serial.printf("Wi-Fi: talking to %s\n", netUrl(i));
+      wifiTrying = -1;
+      face = restingFace();       // the network list goes, the face comes back
       return;
     }
   }
-  Serial.printf("\nWi-Fi: connected, IP %s, access point %s (channel %d, %d dBm)\n",
-                WiFi.localIP().toString().c_str(), WiFi.BSSIDstr().c_str(),
-                WiFi.channel(), WiFi.RSSI());
-  face = FACE_IDLE;
+  wifiTrying = -1;
+  startAccessPoint();
+  face = restingFace();
 }
 
 // Held while Happy talks to the PC, and while roaming, so a switch never cuts off a request.
@@ -1641,6 +1907,46 @@ void playReply(size_t bytes) {
   for (int i = 0; i < 8; i++) amp.write((uint8_t*)frame, sizeof(frame));
 }
 
+// A request to the PC failed with this HTTP code (negative = HTTPClient's own errors): puts the
+// likely reason under the face (setProblem), in two lines of up to 21 characters.
+void showRequestProblem(int code, const String& url) {
+  char buf[24];
+  bool https = url.startsWith("https://");
+  int hostStart, hostEnd;
+  urlHostSpan(url, hostStart, hostEnd);
+  String host = url.substring(hostStart, hostEnd);
+  if (lookupFailed.length()) {                               // mDNS didn't find PCNAME.local
+    snprintf(buf, sizeof(buf), "%.21s", lookupFailed.c_str());
+    setProblem("Can't find the PC", buf, true);
+  } else if (code == HTTPC_ERROR_CONNECTION_REFUSED) {       // -1: couldn't connect at all
+    IPAddress ip;
+    if (https && !WiFi.hostByName(host.c_str(), ip))
+      setProblem("No internet, or", "server name unknown", true);
+    else if (https)
+      setProblem("Can't connect to", "the server (https)", true);
+    else
+      setProblem("PC doesn't answer:", "server off? firewall?", true);
+  } else if (code == HTTPC_ERROR_READ_TIMEOUT) {             // -11
+    setProblem("No answer in 60 s:", "PC busy or too slow", true);
+  } else if (code == HTTPC_ERROR_SEND_HEADER_FAILED || code == HTTPC_ERROR_SEND_PAYLOAD_FAILED ||
+             code == HTTPC_ERROR_NOT_CONNECTED || code == HTTPC_ERROR_CONNECTION_LOST ||
+             code == HTTPC_ERROR_STREAM_WRITE) {
+    setProblem("Connection lost:", "Wi-Fi signal weak?", true);
+  } else if (code == 401 || code == 403) {
+    setProblem("Server refused:", "wrong HAPPY_KEY", true);
+  } else if (code == 502 || code == 503 || code == 504 || code == 530) {
+    setProblem(https ? "Tunnel can't reach" : "Server can't answer", https ? "the PC: is it on?" : "(is it starting?)", true);
+  } else if (code == 404) {
+    setProblem("Wrong server path:", "url must end in /talk", true);
+  } else if (code >= 500) {
+    snprintf(buf, sizeof(buf), "error %d", code);
+    setProblem("The server failed:", buf, true);
+  } else {
+    snprintf(buf, sizeof(buf), "%d", code);
+    setProblem("Request failed, code", buf, true);
+  }
+}
+
 // Sends the recording. needName = the server should only answer if it hears "Happy".
 // Returns true if Happy answered.
 bool talkToHappyLocked(size_t samples, bool needName);
@@ -1713,13 +2019,15 @@ bool talkToHappyLocked(size_t samples, bool needName) {
       Serial.println("Cloudflare can't reach the PC: is it on, with cloudflared and stt_server.py running?");
     // -1/-3 (can't connect / upload cut off) with a weak signal = Wi-Fi range, not the server
     if (!apMode) Serial.printf("Wi-Fi signal: %d dBm (below -75 is weak)\n", WiFi.RSSI());
-    if (code < 0) serverIp = IPAddress();   // look the PC's name up again next time
     http.end();
+    showRequestProblem(code, url);          // under the face until an answer comes through
+    if (code < 0) serverIp = IPAddress();   // look the PC's name up again next time
     face = FACE_SAD;
     delay(1500);                 // show the sad face for a moment
     face = restingFace();
     return false;
   }
+  clearProblem();                // the PC answered: any old problem is gone
   String heard = urlDecode(http.header("X-Happy-Text"));
   Serial.printf("You:   %s\n", heard.c_str());
   bool ignored = http.header("X-Happy-Ignored") == "1";
