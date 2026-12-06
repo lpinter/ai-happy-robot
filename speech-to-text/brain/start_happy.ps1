@@ -62,15 +62,17 @@ if (-not $NoMonitor) {
         $_.Name -eq 'serial-monitor.exe' -or
         ($_.Name -eq 'arduino-cli.exe' -and $_.CommandLine -match '\smonitor(\s|$)')
     }
+    . (Join-Path $PSScriptRoot '..\..\tools\find-arduino-cli.ps1')
+    $cli = Find-ArduinoCli
     if ($running) {
         Say "Serial monitor already open - not starting another"
-    } elseif (-not (Get-Command arduino-cli -ErrorAction SilentlyContinue)) {
+    } elseif (-not $cli) {
         Say "arduino-cli not found - no serial monitor"
     } elseif ([System.IO.Ports.SerialPort]::GetPortNames() -notcontains $SerialPort) {
         Say "$SerialPort not present (robot unplugged?) - no serial monitor"
     } else {
         Say "Opening serial monitor on $SerialPort at $Baud baud"
-        Start-Process arduino-cli -ArgumentList 'monitor', '--port', $SerialPort, '--config', "baudrate=$Baud"
+        Start-Process $cli -ArgumentList 'monitor', '--port', $SerialPort, '--config', "baudrate=$Baud"
     }
 }
 

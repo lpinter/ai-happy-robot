@@ -11,6 +11,13 @@ param(
     [string]$RobotDir = ""
 )
 
+. (Join-Path $PSScriptRoot 'find-arduino-cli.ps1')
+$cli = Find-ArduinoCli
+if (-not $cli) {
+    Write-Host "arduino-cli not found - install the Arduino IDE (its bundled arduino-cli is signed)."
+    exit 1
+}
+
 $buildArgs = @()
 if ($RobotDir) {
     $robot = Split-Path $RobotDir -Leaf
@@ -54,7 +61,7 @@ if ($monitors) {
     Start-Sleep -Seconds 1
 }
 
-arduino-cli compile --fqbn $Fqbn @buildArgs --upload --port $Port $Sketch
+& $cli compile --fqbn $Fqbn @buildArgs --upload --port $Port $Sketch
 $result = $LASTEXITCODE
 
 # Wait for the board to reboot and its USB port to come back (up to ~10 s).
@@ -67,7 +74,7 @@ for ($i = 0; $i -lt 20 -and -not $portUp; $i++) {
 if ($portUp) {
     Start-Sleep -Seconds 1   # give the port a moment to settle after it reappears
     Write-Host "Opening serial monitor on $Port at $Baud baud..."
-    Start-Process arduino-cli -ArgumentList 'monitor', '--port', $Port, '--config', "baudrate=$Baud"
+    Start-Process $cli -ArgumentList 'monitor', '--port', $Port, '--config', "baudrate=$Baud"
 } else {
     Write-Host "$Port not detected - no serial monitor opened."
 }

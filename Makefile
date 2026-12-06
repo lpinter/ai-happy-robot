@@ -56,4 +56,4 @@ endif
 
 # Open a serial monitor on the robot's port in a separate window.
 serial:
-	powershell -NoProfile -Command "Start-Process arduino-cli -ArgumentList 'monitor','--port','$(PORT)','--config','baudrate=$(BAUD)'"
+	powershell -NoProfile -Command ". tools/find-arduino-cli.ps1; Start-Process (Find-ArduinoCli) -ArgumentList 'monitor','--port','$(PORT)','--config','baudrate=$(BAUD)'"
