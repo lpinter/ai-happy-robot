@@ -52,9 +52,11 @@
 // "Happy, hide help".
 // "Happy, clear screen" or "Happy, hide all" hides everything above (help, heard text, settings list,
 // signal and level bars, the settings-change notice) and brings back the plain face.
-// "Happy, what do you see?" (or "look at this"): Happy says "Let me look.", turns its camera on, takes
-// one photo (same camera code as firmware/tests/cam_snap), turns the camera off again and sends the
-// photo to the PC's /see. Gemma looks at it and Happy says what it sees (see "camera" below).
+// "Happy, what do you see?" (or "look at this"): Happy says "Let me look." and turns its camera on
+// (same camera code as firmware/tests/cam_snap). For 3 seconds the display shows what the camera
+// sees, so you can get into the picture, with a bar of dashes that's full when the photo is taken.
+// Then the camera goes off again and the photo goes to the PC's /see. Gemma looks at it and Happy
+// says what it sees (see "camera" below).
 //
 // Board: ESP32S3 Dev Module, Flash 16MB, PSRAM "OPI PSRAM" (needed for the buffers).
 // Core:  esp32 by Espressif 3.x (uses ESP_I2S.h, same as mic_test and amp_test).
@@ -69,6 +71,7 @@
 #include <Preferences.h>
 #include <algorithm>
 #include "esp_camera.h"
+#include "jpeg_decoder.h"   // esp_jpeg (comes with the camera driver): the small preview of each frame
 
 // Wi-Fi name/password and server URL live in secrets.h (gitignored), one per robot:
 // speech-to-text/robots/<name>/secrets.h. `make upload <name>` adds that folder to the include path.
@@ -223,11 +226,23 @@ const uint16_t TEXT  = 0xFFFF;   // white
 // FACE_HEARD = "Happy, show what you hear": the heard text instead of the face (see "heard text" below)
 // FACE_WIFI = connecting: the known Wi-Fi networks, the one being tried in yellow (see connectWifi)
 // FACE_HELP = "Happy, show help": the voice commands instead of the face (see drawHelpScreen)
+// FACE_PREVIEW = "Happy, what do you see?": what the camera sees, with a bar of dashes that's full
+// when the photo is taken (see drawPreviewScreen)
 enum Face { FACE_SLEEP, FACE_IDLE, FACE_LISTEN, FACE_THINK, FACE_SPEAK, FACE_SAD, FACE_SETTINGS, FACE_HEARD,
-            FACE_WIFI, FACE_HELP };
+            FACE_WIFI, FACE_HELP, FACE_PREVIEW };
 volatile Face face = FACE_SLEEP; // set by the main loop, drawn by faceTask
 volatile float mouthOpen = 0;    // 0..1, how loud Happy is speaking right now
 volatile bool settingsShown = false;   // the settings list is up; faceTask shows it for every face but FACE_SPEAK
+
+// The camera preview (FACE_PREVIEW): lookAndTell (core 1) shrinks each camera frame into previewImg,
+// faceTask (core 0) draws it. previewLock keeps faceTask from drawing a half-written frame.
+const int PREVIEW_W = 128, PREVIEW_H = 96;   // 4:3 like the photo, the top of the display
+uint16_t* previewImg = nullptr;        // PREVIEW_W x PREVIEW_H, RGB565 big-endian like fb (in PSRAM)
+SemaphoreHandle_t previewLock = nullptr;
+volatile uint32_t previewSeq = 0;      // +1 per new frame, so faceTask redraws
+volatile int previewPercent = 0;       // how full the bar of dashes is (100 = the photo is taken)
+volatile bool previewThinking = false; // the photo is taken and the PC is looking at it: it stays up,
+                                       // with "Thinking..." under it, until Happy speaks
 
 // When a voice command changes a setting, the bottom line of the display shows e.g. "volume 70 -> 50"
 // for NOTICE_MS (over every face but the settings list, which shows the new value itself).
@@ -835,6 +850,28 @@ bool problemShown(Face f) {
   return problemUp && (f == FACE_IDLE || f == FACE_SAD);
 }
 
+// The camera preview: the latest frame on top, under it a bar of dashes growing from left to right
+// (full = the photo is taken) and how far along it is. Once the PC is looking at the photo, the photo
+// stays with "Thinking" and 0-3 animated dots (`dots`) under it.
+void drawPreviewScreen(int dots) {
+  if (previewImg && xSemaphoreTake(previewLock, pdMS_TO_TICKS(50))) {
+    memcpy(fb, previewImg, PREVIEW_W * PREVIEW_H * sizeof(uint16_t));   // already big-endian
+    xSemaphoreGive(previewLock);
+  }
+  const int DASHES = 21;                 // 21 x 6 px = the display's width
+  int pct = constrain((int)previewPercent, 0, 100);
+  int n = (pct * DASHES + 50) / 100;
+  char bar[DASHES + 1];
+  memset(bar, '-', n);
+  bar[n] = 0;
+  drawText(1, 100, bar, pct >= 100 ? EYES : SMILE);
+  char label[24];
+  if (previewThinking) snprintf(label, sizeof(label), "Thinking%.*s", dots, "...");
+  else if (pct >= 100) snprintf(label, sizeof(label), "Got it! 100%%");
+  else            snprintf(label, sizeof(label), "Look at me... %d%%", pct);
+  drawText(1, 115, label, TEXT);
+}
+
 void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice, float level, int scroll) {
   memset(fb, 0, sizeof(fb));
   int eyeH = blink ? 2 : 18;
@@ -888,6 +925,10 @@ void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice, fl
       drawHelpScreen(bottom);
       break;
     }
+    case FACE_PREVIEW:                             // "Happy, what do you see?": the camera's picture
+      drawPreviewScreen(dots);
+      oledShow();
+      return;                                      // nothing on top of it
   }
   if (apHintShown(f)) {
     drawApHint();                // instead of the notice and the bars, which would sit on top of it
@@ -928,9 +969,10 @@ void faceTask(void*) {
   uint64_t lastWifi = 0;           // the Wi-Fi screen's state last drawn (0 = not on screen)
   bool lastApHint = false;         // "Connect computer to ..." last drawn
   uint32_t lastProblem = 0;        // the problem text last drawn (0 = none on screen)
+  uint32_t lastPreview = 0;        // the camera frame and bar last drawn (0 = preview not on screen)
   while (true) {
     Face f = face;
-    if (f == FACE_WIFI) {}                                     // connecting: always the network list
+    if (f == FACE_WIFI || f == FACE_PREVIEW) {}                // connecting / taking a photo: always that screen
     else if (settingsShown && f != FACE_SPEAK) f = FACE_SETTINGS;   // the list stays until Happy speaks
     else if (helpShown) f = FACE_HELP;                         // the command list, even while speaking
     else if (heardShown) f = FACE_HEARD;                       // the heard text, even while speaking
@@ -975,7 +1017,7 @@ void faceTask(void*) {
       else if (now >= nextBlink) blink = true;
     }
     int mouth = f == FACE_SPEAK ? (int)(mouthOpen * 18) : 0;
-    int dots = f == FACE_THINK || f == FACE_WIFI ? (now / 300) % 4 : 0;
+    int dots = f == FACE_THINK || f == FACE_WIFI || (f == FACE_PREVIEW && previewThinking) ? (now / 300) % 4 : 0;
 
     // Look toward the last sound. While Happy thinks and answers, it keeps looking at you
     // (the mic isn't read then); GAZE_HOLD_MS after that, the eyes glide back to the middle.
@@ -1003,12 +1045,14 @@ void faceTask(void*) {
     uint64_t wifiNow = f == FACE_WIFI ? ((uint64_t)wifiInRange << 32) | ((uint64_t)wifiFailed << 8) |
                                         ((uint32_t)(wifiTrying + 1) << 2) | (wifiProblemShown << 1) | wifiScanning | 1ull << 63 : 0;
     uint32_t heardNow = f == FACE_HEARD ? heardSeq : 0;
+    uint32_t previewNow = f == FACE_PREVIEW ? previewSeq * 128 + previewPercent : 0;
     // the problem text (on the Wi-Fi screen or under the face): redraw when it changes or comes and goes
     uint32_t problemNow = (f == FACE_WIFI && wifiProblemShown) || problemShown(f) ? problemSeq * 2 + 1 : 0;
     if (key != lastKey || seq != lastSeq || sig != lastSignal || lvl != lastLevel ||
         heardNow != lastHeard || heardScroll != lastScroll || wifiNow != lastWifi ||
-        apHintShown(f) != lastApHint || problemNow != lastProblem) {
+        apHintShown(f) != lastApHint || problemNow != lastProblem || previewNow != lastPreview) {
       drawFace(f, blink, mouth, dots, look, notice, level, heardScroll);
+      lastPreview = previewNow;
       lastWifi = wifiNow;
       lastApHint = apHintShown(f);
       lastProblem = problemNow;
@@ -2089,13 +2133,17 @@ size_t downloadReply(HTTPClient& http, int len) {
 
 // ------------------------------------------------------------------ camera ("what do you see?")
 // The OV2640/OV3660 on the Freenove ESP32-S3 CAM's ribbon socket (pins fixed by the board, same as
-// firmware/tests/cam_snap). It's only on while taking a photo: turned on, given CAMERA_SETTLE_MS to
-// set its exposure and white balance, one 640x480 JPEG taken, turned off again (saves power and
-// memory, and keeps its clock away from the mic).
+// firmware/tests/cam_snap). It's only on while taking a photo: turned on, its picture shown on the
+// display for CAMERA_PREVIEW_MS (time to get into the picture, and for its exposure and white balance
+// to settle), one 640x480 JPEG taken, turned off again (saves power and memory, and keeps its clock
+// away from the mic).
 // The camera's 20 MHz clock (XCLK) comes from LEDC timer 3 / channel 7: the servos' ledcAttach()
 // takes the lowest free channels (0, 1, 2 on timers 0 and 1), so the two never share one.
 const bool USE_CAMERA       = true;   // false = no camera connected ("what do you see" then says so)
-const int  CAMERA_SETTLE_MS = 1000;   // frames thrown away after turning on, until the picture looks right
+const int  CAMERA_PREVIEW_MS = 3000;  // how long the display shows what the camera sees before the photo,
+                                      // so you can get into the picture (also lets the exposure settle)
+const bool PREVIEW_MIRROR = true;     // show the preview like a mirror (move left, it moves left);
+                                      // the photo itself isn't mirrored
 const bool CAMERA_UPSIDE_DOWN = true; // the camera is mounted upside down in the head: flip the photo top-to-bottom
 
 bool cameraOn() {
@@ -2140,20 +2188,63 @@ bool cameraOn() {
   return true;
 }
 
-// Turns the camera on and takes one photo (nullptr = failed). Give it back with esp_camera_fb_return()
-// and turn the camera off with esp_camera_deinit().
+// Shrinks a 640x480 camera JPEG into previewImg for the display: decoded at 1/4 size (160x120),
+// then every 5th pixel left out (128x96). percent = how full the bar under it is.
+void showPreview(const camera_fb_t* photo, int percent) {
+  static uint16_t* small = nullptr;      // the 160x120 decoded frame (PSRAM, kept for the next time)
+  const int SW = 160, SH = 120;
+  if (!small) small = (uint16_t*)ps_malloc(SW * SH * sizeof(uint16_t));
+  if (!previewImg) previewImg = (uint16_t*)ps_malloc(PREVIEW_W * PREVIEW_H * sizeof(uint16_t));
+  if (!previewLock) previewLock = xSemaphoreCreateMutex();
+  if (!small || !previewImg || !previewLock) return;
+  esp_jpeg_image_cfg_t cfg = {};
+  cfg.indata = photo->buf;
+  cfg.indata_size = photo->len;
+  cfg.outbuf = (uint8_t*)small;
+  cfg.outbuf_size = SW * SH * sizeof(uint16_t);
+  cfg.out_format = JPEG_IMAGE_FORMAT_RGB565;
+  cfg.out_scale = JPEG_IMAGE_SCALE_1_4;
+  cfg.flags.swap_color_bytes = 1;        // big-endian, the way the display takes it
+  esp_jpeg_image_output_t out;
+  if (esp_jpeg_decode(&cfg, &out) == ESP_OK && out.width == SW && out.height == SH) {
+    xSemaphoreTake(previewLock, portMAX_DELAY);
+    for (int y = 0; y < PREVIEW_H; y++) {
+      const uint16_t* row = small + (y * SH / PREVIEW_H) * SW;
+      for (int x = 0; x < PREVIEW_W; x++) {
+        int sx = x * SW / PREVIEW_W;
+        previewImg[y * PREVIEW_W + x] = row[PREVIEW_MIRROR ? SW - 1 - sx : sx];
+      }
+    }
+    xSemaphoreGive(previewLock);
+    previewSeq++;
+  }
+  previewPercent = percent;
+}
+
+// Turns the camera on, shows what it sees on the display for CAMERA_PREVIEW_MS (with the bar of
+// dashes growing to 100%), then takes one photo (nullptr = failed) and leaves it on the display.
+// Give it back with esp_camera_fb_return() and turn the camera off with esp_camera_deinit().
 camera_fb_t* takePhoto() {
   if (!cameraOn()) return nullptr;
+  previewPercent = 0;
+  previewThinking = false;
+  face = SHOW_FACE ? FACE_PREVIEW : FACE_LISTEN;
   unsigned long t0 = millis();
-  while (millis() - t0 < (unsigned long)CAMERA_SETTLE_MS) {   // let exposure and white balance settle
+  for (unsigned long gone; (gone = millis() - t0) < (unsigned long)CAMERA_PREVIEW_MS;) {
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) break;
+    if (SHOW_FACE) showPreview(fb, gone * 100 / CAMERA_PREVIEW_MS);
     esp_camera_fb_return(fb);
   }
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     Serial.println("Camera: no frame");
     esp_camera_deinit();
+    return nullptr;
+  }
+  if (SHOW_FACE) {
+    showPreview(fb, 100);                // the photo itself, with the full bar
+    delay(700);                          // long enough to see it
   }
   return fb;
 }
@@ -2168,6 +2259,7 @@ bool lookAndTell() {
     return false;
   }
   face = FACE_LISTEN;            // eyes wide while looking; the servos rest, so the photo isn't blurred
+                                 // (takePhoto then shows the camera's picture instead)
   Serial.println("Camera: on, taking a photo...");
   camera_fb_t* fb = takePhoto();
   if (!fb) {
@@ -2178,7 +2270,8 @@ bool lookAndTell() {
     return false;
   }
   Serial.printf("Camera: %ux%u photo, %u bytes, sending...\n", fb->width, fb->height, fb->len);
-  face = FACE_THINK;
+  if (SHOW_FACE) previewThinking = true;   // the photo stays up while the PC looks at it
+  else face = FACE_THINK;
   NetworkClientSecure tls;
   HTTPClient http;
   String url = serverUrl();

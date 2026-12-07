@@ -524,8 +524,11 @@ whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `
   "hide everything") hides all of the above at once: help, heard text, settings list, signal and
   level bars, and the settings-change notice. Skips the AI too
 - What Happy sees: "Happy, what do you see?" (or "what can you see", "what are you looking at",
-  "look at this") makes Happy say "Let me look.", turn its camera on, take one 640x480 photo, turn
-  the camera off again and send the photo to the server's `/see`. Gemma looks at the photo and
+  "look at this") makes Happy say "Let me look." and turn its camera on. For 3 seconds
+  (`CAMERA_PREVIEW_MS`) the display shows what the camera sees, like a mirror, so you can get into
+  the picture; a bar of dashes under it fills up and is full when the 640x480 photo is taken. The
+  photo stays on the display for a moment, the camera goes off again and the photo goes to the
+  server's `/see`. Gemma looks at the photo and
   Happy says what it sees. The LM Studio model must be one that reads images (Gemma 4 does); if it
   can't, Happy says "Sorry, I can't see right now." and the server log shows why. The last photo is
   saved as `last_photo.jpg` next to `last_recording.wav`. No camera? Set `USE_CAMERA = false` in
