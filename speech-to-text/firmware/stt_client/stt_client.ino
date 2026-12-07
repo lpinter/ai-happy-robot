@@ -759,11 +759,28 @@ uint16_t levelColor(float level) {
   return level >= levelStartAt() ? BAR_GREEN : level >= levelEndAt() ? BAR_YELLOW : BAR_RED;
 }
 
+extern const char* wifiSsid;     // the network being used, with the Wi-Fi code below
+
+// The signal row's title: "Wi-Fi signal" on the left, the network's name right-aligned over the
+// last bar. If both don't fit with a space between them, "signal" is dropped; a name still too
+// long is cut short.
+void drawSignalRow(int base) {
+  const char* label = signalShown ? "Wi-Fi signal" : "Weak Wi-Fi signal";
+  const int maxChars = (124 - 5) / 6;             // the row is 19 characters wide (x 5..123)
+  int ssidLen = strlen(wifiSsid);
+  if ((int)strlen(label) + 1 + ssidLen > maxChars) label = signalShown ? "Wi-Fi" : "Weak Wi-Fi";
+  int n = min(ssidLen, maxChars - (int)strlen(label) - 1);
+  char ssid[20];
+  snprintf(ssid, sizeof(ssid), "%.*s", n, wifiSsid);
+  drawBars(base, label, signalBars(signalDbm), signalColor(signalDbm));
+  drawText(124 - 6 * n, base - 14, ssid, TEXT);
+}
+
 // The bar rows: the signal on the bottom row, the level on the bottom row or just above the signal.
 void drawBarRows(float level) {
   int base = 127;
   if (signalBarsUp()) {
-    drawBars(base, signalShown ? "Wi-Fi signal" : "Weak Wi-Fi signal", signalBars(signalDbm), signalColor(signalDbm));
+    drawSignalRow(base);
     base -= BAR_ROW_H;
   }
   if (levelShown)

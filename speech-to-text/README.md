@@ -496,6 +496,8 @@ whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `
   display, measured again every second: red = weak (below -75 dBm), yellow = ok, green = good
   (-60 dBm and up). They stay over every face until "Happy, hide signal" (or "hide wifi signal").
   This one skips the AI too. On Happy's own network (no router) all bars stay grey.
+  The network's name (SSID) is shown right-aligned above the bars; if it doesn't fit next to
+  `Wi-Fi signal`, the label shortens to `Wi-Fi` (and a name still too long is cut short).
   The bars also come up by themselves, labelled `Weak Wi-Fi signal`, when the signal stays weak
   (red, below -75 dBm) for 3 seconds, and go away once it has been good (green, -60 dBm or
   better) for a whole minute (`WEAK_SHOW_MS`, `GOOD_HIDE_MS`)
