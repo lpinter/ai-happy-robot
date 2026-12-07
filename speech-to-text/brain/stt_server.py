@@ -15,12 +15,16 @@ Endpoints:
                 "hear" / "hide_hear" = show what Happy hears as scrolling text instead of the face / hide it,
                 "help" / "hide_help" = show the voice commands Happy knows instead of the face / hide them,
                 "clear" = back to the plain face: hides the help page, the heard text, the settings list,
-                the signal and level bars and the settings-change notice)
+                the signal and level bars and the settings-change notice,
+                "see" = "what do you see": after speaking, take a photo and POST it to /see)
                 request header X-Happy-Wake: 1 -> only answer if the text contains a wake word
                 (hands-free mode); otherwise the response is empty with X-Happy-Ignored: 1
                 request header X-Happy-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
                 current settings and their ranges
                 request header X-Happy-Robot: "furby" -> which robot is talking (none = happy)
+  POST /see   JPEG photo in (Content-Type: image/jpeg) -> what Happy sees, spoken: the same answer
+                as /talk (X-Happy-Reply, X-Happy-Head). The robot sends it after a "see" answer;
+                Gemma looks at the photo and answers the question that asked for it
   POST /stt   audio in -> JSON {"text": ..., "reply": ...}  (no speech, handy for debugging)
   POST /chat  {"text": "..."} -> JSON reply                  (tests LM Studio without a mic)
   POST /say   {"text": "..."} -> WAV file                    (tests the voice; add "chat": true to
@@ -61,6 +65,10 @@ the face back. "Happy, show help" / "hide help" (help / hide_help): the robot re
 a list of the commands it reacts to, or brings the face back. "Happy, clear screen" / "hide all"
 (clear) hides everything the display shows (help page, heard text, settings list, signal and level
 bars, the settings-change notice) and brings the face back.
+"Happy, what do you see?" (or "what can you see", "look at this"): the answer is "Let me look." with
+X-Happy-Show: see; the robot turns its camera on, takes one photo, turns it off again and POSTs the
+photo to /see. Gemma (it must be a model that takes images) looks at it and the robot speaks what it
+sees. The last photo is kept as last_photo.jpg next to the recordings.
 
 Audio in (/talk and /stt):
   * Content-Type: application/octet-stream -> raw PCM, 16 kHz, 16-bit LE, mono (ESP32)
@@ -87,6 +95,7 @@ Run:   py stt_server.py --model large-v3-turbo --language en
 """
 
 import argparse
+import base64
 import hmac
 import io
 import ipaddress
@@ -171,6 +180,7 @@ class Robot:
         self.history_lock = Lock()
         self.memory_lock = Lock()         # its long-term memory file
         self.settings = {}                # its latest settings report: name -> (value, low, high)
+        self.look_question = ""           # what was said to make it look ("what do you see?"), for /see
         try:
             self.personality = Path(self.personality_file).read_text(encoding="utf-8")
             found = "personality"
@@ -302,6 +312,16 @@ BAR_DISPLAYS = {   # name -> (what the person says, Happy's answer to show, to h
 CLEAR_DISPLAY = re.compile(r"\bclear\s+(the\s+|your\s+)?(screen|display)\b"
                            r"|\bhide\s+(it\s+)?(all|everything)\b", re.I)
 CLEAR_DISPLAY_REPLY = "Okay, back to my face."
+# "Happy, what do you see?" (or "what can you see", "what are you seeing", "look at this/me"): the
+# robot takes a photo with its camera and sends it to /see (X-Happy-Show: see), and the AI describes it.
+LOOK_COMMAND = re.compile(r"\bwhat\s+(do|can|did)\s+(you|u)\s+see\b|\bwhat\s+are\s+(you|u)\s+(seeing|looking\s+at)\b"
+                          r"|\blook\s+at\s+(this|that|me|these)\b", re.I)
+LOOK_REPLY = "Let me look."
+# Sent with the photo, after what the person said
+LOOK_NOTE = ("\n\n(The attached photo is what your camera sees right now, taken just after you said "
+             "\"Let me look.\". Answer as if you are looking with your own eyes: say what you see, "
+             "briefly, in your own style. Don't call it a photo or an image.)")
+LOOK_FAILED = "Sorry, I can't see right now."
 
 
 def bar_display_command(text: str):
@@ -631,15 +651,21 @@ def system_prompt(robot: Robot, settings: dict = None) -> str:
 
 # ---------------------------------------------------------------- the brain (LM Studio)
 
-def ask_llm(robot: Robot, text: str, settings: dict = None) -> dict:
+def ask_llm(robot: Robot, text: str, settings: dict = None, image: bytes = None) -> dict:
     """Send what the person said to Gemma in LM Studio (OpenAI-compatible API), with the robot's
     personality, memory and conversation so far.
     settings: the robot's current settings (name -> (value, low, high)), so it can change them;
-    None = the ones it reported last."""
+    None = the ones it reported last.
+    image: a JPEG photo from the robot's camera to look at with the text (the model must take images)."""
     settings = settings if settings is not None else robot.settings
+    content = text
+    if image:
+        url = "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
+        content = [{"type": "text", "text": text + LOOK_NOTE},
+                   {"type": "image_url", "image_url": {"url": url}}]
     with robot.history_lock:
         messages = [{"role": "system", "content": system_prompt(robot, settings)}] + robot.history + \
-                   [{"role": "user", "content": text}]
+                   [{"role": "user", "content": content}]
     payload = {
         "model": args.lm_model,
         "messages": messages,
@@ -654,6 +680,9 @@ def ask_llm(robot: Robot, text: str, settings: dict = None) -> dict:
     try:
         with urllib.request.urlopen(req, timeout=300) as r:  # first call loads the model: slow
             data = json.load(r)
+    except urllib.error.HTTPError as e:   # LM Studio answered, but refused (e.g. a model without images)
+        detail = e.read().decode("utf-8", "replace")[:300]
+        return {"reply": "", "llm_error": f"LM Studio refused the request ({e.code}): {detail}"}
     except urllib.error.URLError as e:
         return {"reply": "", "llm_error": f"LM Studio not reachable at {args.lm_url}: {e}. "
                                           "Is the server running? (lms server start)"}
@@ -672,7 +701,8 @@ def ask_llm(robot: Robot, text: str, settings: dict = None) -> dict:
     remembered_reply = reply + (f"\n[HEAD: {', '.join(moves)}]" if moves else "") \
                               + (f"\n[SET: {', '.join(changes)}]" if changes else "")
     with robot.history_lock:
-        robot.history.extend([{"role": "user", "content": text},
+        # the photo itself isn't kept (too big to send every time): only that there was one
+        robot.history.extend([{"role": "user", "content": text + (" [you looked with your camera]" if image else "")},
                               {"role": "assistant", "content": remembered_reply}])
         del robot.history[:-2 * args.history]   # keep the last N exchanges
     result = {"reply": reply, "seconds_llm": round(time.time() - t0, 2)}
@@ -830,6 +860,12 @@ class Handler(BaseHTTPRequestHandler):
             result.update(reply=reply, show=show)
             print(f"{me} {reply}  (display: {show})")
             return result
+        if result["text"] and LOOK_COMMAND.search(result["text"]):
+            # a fixed command, no AI yet: the robot says "Let me look.", then sends a photo to /see
+            robot.look_question = result["text"]
+            result.update(reply=LOOK_REPLY, show="see")
+            print(f"{me} {LOOK_REPLY}  (camera: take a photo)")
+            return result
         if result["text"] and SHOW_SETTINGS.search(result["text"]):
             # a fixed command, no AI needed: the robot draws its settings instead of the face
             result.update(reply=SHOW_SETTINGS_REPLY, show="settings")
@@ -886,11 +922,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._allowed():
             return
-        routes = {"/talk": self._talk, "/stt": self._stt, "/chat": self._chat, "/say": self._say}
+        routes = {"/talk": self._talk, "/see": self._see, "/stt": self._stt, "/chat": self._chat,
+                  "/say": self._say}
         route = routes.get(self.path)
         if route:
             return route()
-        self._send_json(404, {"error": "use POST /talk, /stt, /chat or /say"})
+        self._send_json(404, {"error": "use POST /talk, /see, /stt, /chat or /say"})
 
     def _stt(self):
         robot = self._robot()
@@ -912,6 +949,10 @@ class Handler(BaseHTTPRequestHandler):
         reply = result.get("reply") or ""
         if not reply and result.get("llm_error"):
             reply = "Sorry, my brain is not answering right now."
+        self._send_speech(robot, result, reply)
+
+    def _send_speech(self, robot: Robot, result: dict, reply: str):
+        """Speaks `reply` and sends it with the X-Happy-* headers (the answer to /talk and /see)."""
         t0 = time.time()
         speech = speak(reply, voice=robot.voice, speed=robot.speed)
         if len(speech):
@@ -924,6 +965,27 @@ class Handler(BaseHTTPRequestHandler):
                     "X-Happy-Set": ",".join(result.get("set") or []),
                     "X-Happy-Show": result.get("show") or "",
                     "X-Happy-Ignored": "1" if result.get("ignored") else "0"})
+
+    def _see(self):
+        """The photo the robot took after "what do you see?": Gemma looks at it and answers."""
+        robot = self._robot()
+        if robot is None:
+            return
+        photo = self._read_body()
+        if photo[:2] != b"\xff\xd8":   # every JPEG starts with FF D8
+            return self._send_json(400, {"error": "send a JPEG photo (Content-Type: image/jpeg)"})
+        if robot.recordings:   # keep it, to see what the robot saw
+            Path(robot.recordings, "last_photo.jpg").write_bytes(photo)
+        question = robot.look_question or "What do you see?"
+        who = self.headers.get("Cf-Connecting-IP") or self.client_address[0]
+        print(f"[{robot.name} {who}] photo, {len(photo) // 1024} KB\n  you    : {question}")
+        result = {"text": ""}   # no new words heard: the robot keeps its "heard" log as it is
+        if args.no_llm:
+            result["llm_error"] = "--no-llm"
+        else:
+            result.update(ask_llm(robot, question, {}, image=photo))   # {}: no setting changes from a photo
+        print(f"  {robot.name:<7}: {result.get('reply') or result.get('llm_error')}")
+        self._send_speech(robot, result, result.get("reply") or LOOK_FAILED)
 
     def _chat(self):
         req = self._read_json()   # {"text": "...", "robot": "furby"} (no robot = Happy)
@@ -1044,7 +1106,7 @@ def main():
         server = Server((args.host, args.port), Handler)
     except OSError as e:
         raise SystemExit(f"Port {args.port} is busy ({e}). Is another stt_server.py already running?")
-    print(f"Listening on http://{args.host}:{args.port}  (POST /talk /stt /chat /say, GET /health /memory /settings)")
+    print(f"Listening on http://{args.host}:{args.port}  (POST /talk /see /stt /chat /say, GET /health /memory /settings)")
     server.serve_forever()
 
 

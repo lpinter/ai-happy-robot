@@ -52,6 +52,9 @@
 // "Happy, hide help".
 // "Happy, clear screen" or "Happy, hide all" hides everything above (help, heard text, settings list,
 // signal and level bars, the settings-change notice) and brings back the plain face.
+// "Happy, what do you see?" (or "look at this"): Happy says "Let me look.", turns its camera on, takes
+// one photo (same camera code as firmware/tests/cam_snap), turns the camera off again and sends the
+// photo to the PC's /see. Gemma looks at it and Happy says what it sees (see "camera" below).
 //
 // Board: ESP32S3 Dev Module, Flash 16MB, PSRAM "OPI PSRAM" (needed for the buffers).
 // Core:  esp32 by Espressif 3.x (uses ESP_I2S.h, same as mic_test and amp_test).
@@ -65,6 +68,7 @@
 #include <esp_system.h>
 #include <Preferences.h>
 #include <algorithm>
+#include "esp_camera.h"
 
 // Wi-Fi name/password and server URL live in secrets.h (gitignored), one per robot:
 // speech-to-text/robots/<name>/secrets.h. `make upload <name>` adds that folder to the include path.
@@ -700,6 +704,7 @@ const char* const HELP_LINES[] = {
   "show wifi signal",
   "show sound level",
   "show what you hear",
+  "what do you see",
   "hide help/signal/...",
   "clear screen",
   "louder / quieter",
@@ -2025,6 +2030,191 @@ void showRequestProblem(int code, const String& url) {
   }
 }
 
+// Starts a request to the PC: the address, the secrets and what every request tells it (which
+// robot, its settings). Waits up to 60 s for the answer: Whisper + Gemma + Kokoro, and the first
+// request after a restart is slower. tls is only used for https:// (the Cloudflare Tunnel); declare
+// it before http, so it outlives it.
+void beginRequest(NetworkClientSecure& tls, HTTPClient& http, const String& url, const char* contentType) {
+  http.setTimeout(60000);
+  if (url.startsWith("https://")) {
+    tls.useBuiltinCACertBundle();  // checks the server's certificate against the usual root CAs
+    http.begin(tls, url);
+  } else {
+    http.begin(url);
+  }
+  // the secret stt_server.py asks for on requests through the tunnel (sent on the home network too, harmless)
+  if (strlen(HAPPY_KEY)) http.addHeader("X-Happy-Key", HAPPY_KEY);
+#if defined(CF_ACCESS_ID) && defined(CF_ACCESS_SECRET)
+  if (url.startsWith("https://")) {   // Cloudflare Access service token: checked before the PC sees anything
+    http.addHeader("CF-Access-Client-Id", CF_ACCESS_ID);
+    http.addHeader("CF-Access-Client-Secret", CF_ACCESS_SECRET);
+  }
+#endif
+  http.addHeader("Content-Type", contentType);
+  http.addHeader("X-Happy-Robot", ROBOT_NAME);              // which robot: its own personality and memory
+  http.addHeader("X-Happy-Settings", settingsHeader());   // so the AI knows the current settings
+}
+
+// A request to the PC failed (code = HTTP status, negative = HTTPClient's own errors): says why on
+// the Serial Monitor and under the face, shows the sad face for a moment.
+void requestFailed(HTTPClient& http, int code, const String& url) {
+  Serial.printf("HTTP error %d: %s (%s)\n", code, http.errorToString(code).c_str(), url.c_str());
+  if (code == 401 || code == 403)
+    Serial.println("Refused: HAPPY_KEY in secrets.h must match brain/happy_key.txt (or check the Cloudflare Access token)");
+  else if (code == 502 || code == 530)
+    Serial.println("Cloudflare can't reach the PC: is it on, with cloudflared and stt_server.py running?");
+  // -1/-3 (can't connect / upload cut off) with a weak signal = Wi-Fi range, not the server
+  if (!apMode) Serial.printf("Wi-Fi signal: %d dBm (below -75 is weak)\n", WiFi.RSSI());
+  http.end();
+  showRequestProblem(code, url);          // under the face until an answer comes through
+  if (code < 0) serverIp = IPAddress();   // look the PC's name up again next time
+  face = FACE_SAD;
+  delay(1500);                 // show the sad face for a moment
+  face = restingFace();
+}
+
+// Downloads the spoken answer (len bytes) into `reply`. Returns how many bytes arrived.
+size_t downloadReply(HTTPClient& http, int len) {
+  size_t want = min((size_t)len, MAX_REPLY_BYTES) & ~(size_t)1;
+  WiFiClient* stream = http.getStreamPtr();
+  size_t got = 0;
+  unsigned long t0 = millis();
+  while (got < want && millis() - t0 < 20000) {
+    size_t avail = stream->available();
+    if (avail) got += stream->readBytes(reply + got, min(avail, want - got));
+    else delay(1);
+  }
+  return got;
+}
+
+// ------------------------------------------------------------------ camera ("what do you see?")
+// The OV2640/OV3660 on the Freenove ESP32-S3 CAM's ribbon socket (pins fixed by the board, same as
+// firmware/tests/cam_snap). It's only on while taking a photo: turned on, given CAMERA_SETTLE_MS to
+// set its exposure and white balance, one 640x480 JPEG taken, turned off again (saves power and
+// memory, and keeps its clock away from the mic).
+// The camera's 20 MHz clock (XCLK) comes from LEDC timer 3 / channel 7: the servos' ledcAttach()
+// takes the lowest free channels (0, 1, 2 on timers 0 and 1), so the two never share one.
+const bool USE_CAMERA       = true;   // false = no camera connected ("what do you see" then says so)
+const int  CAMERA_SETTLE_MS = 1000;   // frames thrown away after turning on, until the picture looks right
+const bool CAMERA_UPSIDE_DOWN = true; // the camera is mounted upside down in the head: flip the photo top-to-bottom
+
+bool cameraOn() {
+  camera_config_t c = {};
+  c.pin_pwdn = -1;
+  c.pin_reset = -1;
+  c.pin_xclk = 15;
+  c.pin_sccb_sda = 4;
+  c.pin_sccb_scl = 5;
+  c.pin_d7 = 16;
+  c.pin_d6 = 17;
+  c.pin_d5 = 18;
+  c.pin_d4 = 12;
+  c.pin_d3 = 10;
+  c.pin_d2 = 8;
+  c.pin_d1 = 9;
+  c.pin_d0 = 11;
+  c.pin_vsync = 6;
+  c.pin_href = 7;
+  c.pin_pclk = 13;
+  c.xclk_freq_hz = 20000000;
+  c.ledc_timer = LEDC_TIMER_3;
+  c.ledc_channel = LEDC_CHANNEL_7;
+  c.pixel_format = PIXFORMAT_JPEG;
+  c.frame_size = FRAMESIZE_VGA;      // 640x480: plenty for the AI, ~30-60 KB to send
+  c.jpeg_quality = 10;               // lower = better quality
+  c.fb_count = 1;
+  c.fb_location = CAMERA_FB_IN_PSRAM;
+  c.grab_mode = CAMERA_GRAB_LATEST;
+  esp_err_t err = esp_camera_init(&c);
+  if (err != ESP_OK) {
+    Serial.printf("Camera init FAILED: 0x%x (%s)\n", err, esp_err_to_name(err));
+    return false;
+  }
+  if (CAMERA_UPSIDE_DOWN) {
+    // flipped top-to-bottom only: on this robot's camera that gives the right picture (mirroring
+    // left-to-right as well turned it into a mirror image). Toggled from what the sensor starts with,
+    // as some sensors (OV3660) already start flipped.
+    sensor_t* s = esp_camera_sensor_get();
+    s->set_vflip(s, !s->status.vflip);
+  }
+  return true;
+}
+
+// Turns the camera on and takes one photo (nullptr = failed). Give it back with esp_camera_fb_return()
+// and turn the camera off with esp_camera_deinit().
+camera_fb_t* takePhoto() {
+  if (!cameraOn()) return nullptr;
+  unsigned long t0 = millis();
+  while (millis() - t0 < (unsigned long)CAMERA_SETTLE_MS) {   // let exposure and white balance settle
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (!fb) break;
+    esp_camera_fb_return(fb);
+  }
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    Serial.println("Camera: no frame");
+    esp_camera_deinit();
+  }
+  return fb;
+}
+
+// After "Let me look.": takes a photo and sends it to the PC's /see (the address of /talk with /see
+// at the end), which answers like /talk does: Happy says what it sees. Returns true if it answered.
+bool lookAndTell() {
+  if (!USE_CAMERA) {
+    Serial.println("No camera (USE_CAMERA = false)");
+    setProblem("No camera:", "USE_CAMERA is false", true);
+    face = restingFace();
+    return false;
+  }
+  face = FACE_LISTEN;            // eyes wide while looking; the servos rest, so the photo isn't blurred
+  Serial.println("Camera: on, taking a photo...");
+  camera_fb_t* fb = takePhoto();
+  if (!fb) {
+    setProblem("Camera failed:", "see Serial Monitor", true);
+    face = FACE_SAD;
+    delay(1500);
+    face = restingFace();
+    return false;
+  }
+  Serial.printf("Camera: %ux%u photo, %u bytes, sending...\n", fb->width, fb->height, fb->len);
+  face = FACE_THINK;
+  NetworkClientSecure tls;
+  HTTPClient http;
+  String url = serverUrl();
+  if (url.endsWith("/talk")) url = url.substring(0, url.length() - 5) + "/see";
+  beginRequest(tls, http, url, "image/jpeg");
+  const char* keys[] = {"X-Happy-Reply", "X-Happy-Head"};
+  http.collectHeaders(keys, 2);
+  int code = http.POST(fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+  esp_camera_deinit();           // camera off until the next "what do you see?"
+  Serial.println("Camera: off");
+  if (code != 200) {
+    requestFailed(http, code, url);
+    return false;
+  }
+  clearProblem();
+  Serial.printf("Happy: %s\n", urlDecode(http.header("X-Happy-Reply")).c_str());
+  String head = http.header("X-Happy-Head");
+  if (head.length()) Serial.printf("Head:  %s\n", head.c_str());
+  int len = http.getSize();
+  if (len <= 0) {
+    Serial.println("(nothing to say)");
+    http.end();
+    face = restingFace();
+    return false;
+  }
+  size_t got = downloadReply(http, len);
+  http.end();
+  Serial.printf("Speaking %.1f s...\n", got / 2.0f / SAMPLE_RATE);
+  if (USE_SERVOS && ANIMATE_NECK && head.length()) queueHeadMoves(head);
+  face = FACE_SPEAK;
+  playReply(got);
+  face = restingFace();
+  return true;
+}
+
 // Sends the recording. needName = the server should only answer if it hears "Happy".
 // Returns true if Happy answered.
 bool talkToHappyLocked(size_t samples, bool needName);
@@ -2059,26 +2249,9 @@ bool talkToHappyLocked(size_t samples, bool needName) {
   face = FACE_THINK;
   NetworkClientSecure tls;       // only for https:// (the Cloudflare Tunnel); declared first, so it outlives http
   HTTPClient http;
-  http.setTimeout(60000);        // Whisper + Gemma + Kokoro; the first request after a restart is slower
   String url = serverUrl();
-  if (url.startsWith("https://")) {
-    tls.useBuiltinCACertBundle();  // checks the server's certificate against the usual root CAs
-    http.begin(tls, url);
-  } else {
-    http.begin(url);
-  }
-  // the secret stt_server.py asks for on requests through the tunnel (sent on the home network too, harmless)
-  if (strlen(HAPPY_KEY)) http.addHeader("X-Happy-Key", HAPPY_KEY);
-#if defined(CF_ACCESS_ID) && defined(CF_ACCESS_SECRET)
-  if (url.startsWith("https://")) {   // Cloudflare Access service token: checked before the PC sees anything
-    http.addHeader("CF-Access-Client-Id", CF_ACCESS_ID);
-    http.addHeader("CF-Access-Client-Secret", CF_ACCESS_SECRET);
-  }
-#endif
-  http.addHeader("Content-Type", "application/octet-stream");
-  http.addHeader("X-Happy-Robot", ROBOT_NAME);              // which robot: its own personality and memory
+  beginRequest(tls, http, url, "application/octet-stream");
   http.addHeader("X-Happy-Wake", needName ? "1" : "0");
-  http.addHeader("X-Happy-Settings", settingsHeader());   // so the AI knows the current settings
   // the room noise goes just in front of the recording (pcm has room for it there)
   size_t noiseN = noiseClipFilled;
   int16_t* body = pcm - noiseN;
@@ -2090,19 +2263,7 @@ bool talkToHappyLocked(size_t samples, bool needName) {
 
   int code = http.POST((uint8_t*)body, (noiseN + samples) * sizeof(int16_t));
   if (code != 200) {
-    Serial.printf("HTTP error %d: %s (%s)\n", code, http.errorToString(code).c_str(), url.c_str());
-    if (code == 401 || code == 403)
-      Serial.println("Refused: HAPPY_KEY in secrets.h must match brain/happy_key.txt (or check the Cloudflare Access token)");
-    else if (code == 502 || code == 530)
-      Serial.println("Cloudflare can't reach the PC: is it on, with cloudflared and stt_server.py running?");
-    // -1/-3 (can't connect / upload cut off) with a weak signal = Wi-Fi range, not the server
-    if (!apMode) Serial.printf("Wi-Fi signal: %d dBm (below -75 is weak)\n", WiFi.RSSI());
-    http.end();
-    showRequestProblem(code, url);          // under the face until an answer comes through
-    if (code < 0) serverIp = IPAddress();   // look the PC's name up again next time
-    face = FACE_SAD;
-    delay(1500);                 // show the sad face for a moment
-    face = restingFace();
+    requestFailed(http, code, url);
     return false;
   }
   clearProblem();                // the PC answered: any old problem is gone
@@ -2162,24 +2323,20 @@ bool talkToHappyLocked(size_t samples, bool needName) {
     Serial.println("Display cleared: help, heard text, bars and notice off");
   }
 
+  // "Happy, what do you see?": after "Let me look." it takes a photo and sends it to /see
+  bool look = show == "see";
+
   // download the whole answer first, then play it (no gaps if Wi-Fi stutters)
   int len = http.getSize();
   if (len <= 0) {                // nothing heard: the list (if shown) stays
     Serial.println("(nothing to say)");
     http.end();
+    if (look) return lookAndTell();
     if (showSettings) settingsShown = true;
     face = restingFace();
     return showSettings;
   }
-  size_t want = min((size_t)len, MAX_REPLY_BYTES) & ~(size_t)1;
-  WiFiClient* stream = http.getStreamPtr();
-  size_t got = 0;
-  unsigned long t0 = millis();
-  while (got < want && millis() - t0 < 20000) {
-    size_t avail = stream->available();
-    if (avail) got += stream->readBytes(reply + got, min(avail, want - got));
-    else delay(1);
-  }
+  size_t got = downloadReply(http, len);
   http.end();
   Serial.printf("Speaking %.1f s...\n", got / 2.0f / SAMPLE_RATE);
   if (USE_SERVOS && ANIMATE_NECK && head.length()) queueHeadMoves(head);   // turn while speaking
@@ -2187,6 +2344,7 @@ bool talkToHappyLocked(size_t samples, bool needName) {
   playReply(got);
   settingsShown = showSettings;  // any other answer brings the face back
   face = restingFace();
+  if (look) lookAndTell();
   return true;
 }
 
