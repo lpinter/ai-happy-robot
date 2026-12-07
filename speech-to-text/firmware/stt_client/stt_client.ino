@@ -2137,7 +2137,7 @@ size_t downloadReply(HTTPClient& http, int len) {
 // display for CAMERA_PREVIEW_MS (time to get into the picture, and for its exposure and white balance
 // to settle), one 640x480 JPEG taken, turned off again (saves power and memory, and keeps its clock
 // away from the mic).
-// The camera's 20 MHz clock (XCLK) comes from LEDC timer 3 / channel 7: the servos' ledcAttach()
+// The camera's 6 MHz clock (XCLK) comes from LEDC timer 3 / channel 7: the servos' ledcAttach()
 // takes the lowest free channels (0, 1, 2 on timers 0 and 1), so the two never share one.
 const bool USE_CAMERA       = true;   // false = no camera connected ("what do you see" then says so)
 const int  CAMERA_PREVIEW_MS = 3000;  // how long the display shows what the camera sees before the photo,
@@ -2164,7 +2164,7 @@ bool cameraOn() {
   c.pin_vsync = 6;
   c.pin_href = 7;
   c.pin_pclk = 13;
-  c.xclk_freq_hz = 20000000;
+  c.xclk_freq_hz = 6000000;   // 6 MHz = OV5640 minimum; low clock keeps a long camera cable readable
   c.ledc_timer = LEDC_TIMER_3;
   c.ledc_channel = LEDC_CHANNEL_7;
   c.pixel_format = PIXFORMAT_JPEG;

@@ -24,7 +24,7 @@ bool initCamera() {
   c.pin_vsync = 6;
   c.pin_href = 7;
   c.pin_pclk = 13;
-  c.xclk_freq_hz = 20000000;
+  c.xclk_freq_hz = 6000000;   // 6 MHz = OV5640 minimum; low clock keeps a long camera cable readable
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
   c.pixel_format = PIXFORMAT_JPEG;
