@@ -511,9 +511,16 @@ whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `
   "Happy" in it), yellow = taken as a prompt. It stays up, also while Happy speaks, until "Happy,
   hide what you hear". The log is kept while hidden (last 32 lines), so it also shows what was
   heard just before. Skips the AI too
+- Help: "Happy, show help" (or "show commands") replaces the face with the list of voice commands
+  Happy reacts to: show settings, show wifi signal, show sound level, show what you hear, hide
+  ..., clear screen, louder / quieter, wait longer / shorter, look left / right / up, nod, shake,
+  tilt and reset settings. It stays up, also while Happy speaks, until "Happy, hide help" or
+  "Happy, clear screen". With the bars or a notice at the bottom, the last lines are left out.
+  Showing it hides the heard text and the other way round. Skips the AI too. The list is
+  `HELP_LINES[]` in the sketch
 - Back to the plain face: "Happy, clear screen" (or "clear the display") or "Happy, hide all" (or
-  "hide everything") hides all of the above at once: heard text, settings list, signal and level
-  bars, and the settings-change notice. Skips the AI too
+  "hide everything") hides all of the above at once: help, heard text, settings list, signal and
+  level bars, and the settings-change notice. Skips the AI too
 - Every change also shows on the bottom line of the display for 30 seconds (`NOTICE_MS`), e.g.
   `volume 70 -> 50` (name in cyan, values in orange), or `settings reset`. Not while the settings
   list is up, as that shows the new value itself

@@ -13,8 +13,9 @@ Endpoints:
                 "signal" / "hide_signal" = show / hide the Wi-Fi signal bars,
                 "level" / "hide_level" = show / hide the mic level bars,
                 "hear" / "hide_hear" = show what Happy hears as scrolling text instead of the face / hide it,
-                "clear" = back to the plain face: hides the heard text, the settings list, the
-                signal and level bars and the settings-change notice)
+                "help" / "hide_help" = show the voice commands Happy knows instead of the face / hide them,
+                "clear" = back to the plain face: hides the help page, the heard text, the settings list,
+                the signal and level bars and the settings-change notice)
                 request header X-Happy-Wake: 1 -> only answer if the text contains a wake word
                 (hands-free mode); otherwise the response is empty with X-Happy-Ignored: 1
                 request header X-Happy-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
@@ -56,8 +57,10 @@ turns the robot's Wi-Fi signal bars on or off; "show (voice/sound) level" / "hid
 hide_level) does the same for its mic level bars.
 "Happy, show what you hear" / "hide what you hear" (hear / hide_hear): the robot replaces its face
 with a scrolling log of what Whisper heard (white = ignored, yellow = taken as a prompt), or brings
-the face back. "Happy, clear screen" / "hide all" (clear) hides everything the display shows
-(heard text, settings list, signal and level bars, the settings-change notice) and brings the face back.
+the face back. "Happy, show help" / "hide help" (help / hide_help): the robot replaces its face with
+a list of the commands it reacts to, or brings the face back. "Happy, clear screen" / "hide all"
+(clear) hides everything the display shows (help page, heard text, settings list, signal and level
+bars, the settings-change notice) and brings the face back.
 
 Audio in (/talk and /stt):
   * Content-Type: application/octet-stream -> raw PCM, 16 kHz, 16-bit LE, mono (ESP32)
@@ -280,7 +283,8 @@ SHOW_SETTINGS = re.compile(rf"\b({SHOW}|list)\b.*\bsettings?\b", re.I)
 SHOW_SETTINGS_REPLY = "Here are my settings."
 # Bars on the robot's display, shown or hidden by a fixed command (X-Happy-Show: <name> / hide_<name>):
 # "Happy, show (wifi) signal" / "hide (wifi) signal", "Happy, show (voice/sound) level" / "hide level",
-# and "Happy, show what you hear" / "hide what you hear" (the heard text instead of the face)
+# "Happy, show what you hear" / "hide what you hear" (the heard text instead of the face)
+# and "Happy, show help" / "hide help" (the list of voice commands instead of the face)
 BAR_DISPLAYS = {   # name -> (what the person says, Happy's answer to show, to hide)
     "signal": (re.compile(rf"\b({SHOW}|hide)\b.*\bsignal\b", re.I),
                "Here is my Wi-Fi signal.", "Okay, signal hidden."),
@@ -289,6 +293,8 @@ BAR_DISPLAYS = {   # name -> (what the person says, Happy's answer to show, to h
     # Whisper sometimes writes "hear" as "here"
     "hear": (re.compile(rf"\b({SHOW}|hide)\b.*\bwhat\s+(you|u)\s+(hear|heard|here)\b", re.I),
              "Here is what I hear.", "Okay, back to my face."),
+    "help": (re.compile(rf"\b({SHOW}|hide)\b.*\b(help|commands)\b", re.I),
+             "Here is what you can ask me.", "Okay, help hidden."),
 }
 # "Happy, clear screen" (or "clear the/your screen/display") / "Happy, hide all" (or "hide
 # everything"): the robot hides everything it shows and goes back to its plain face (X-Happy-Show: clear).
@@ -818,7 +824,8 @@ class Handler(BaseHTTPRequestHandler):
             return result
         bars = bar_display_command(result["text"])
         if bars:
-            # a fixed command, no AI needed: the robot shows or hides its signal / level bars
+            # a fixed command, no AI needed: the robot shows or hides its signal / level bars,
+            # the heard text or the help page
             show, reply = bars
             result.update(reply=reply, show=show)
             print(f"{me} {reply}  (display: {show})")

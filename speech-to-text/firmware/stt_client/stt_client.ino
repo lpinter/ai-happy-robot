@@ -48,7 +48,9 @@
 // "Happy, show what you hear" replaces the face with a scrolling log of what Whisper heard: white =
 // not meant for Happy (no "Happy" in it), yellow = taken as a prompt. It stays up (also while Happy
 // speaks) until "Happy, hide what you hear".
-// "Happy, clear screen" or "Happy, hide all" hides everything above (heard text, settings list,
+// "Happy, show help" replaces the face with the list of voice commands Happy reacts to, until
+// "Happy, hide help".
+// "Happy, clear screen" or "Happy, hide all" hides everything above (help, heard text, settings list,
 // signal and level bars, the settings-change notice) and brings back the plain face.
 //
 // Board: ESP32S3 Dev Module, Flash 16MB, PSRAM "OPI PSRAM" (needed for the buffers).
@@ -216,8 +218,9 @@ const uint16_t TEXT  = 0xFFFF;   // white
 // listening, thinking, errors and talk without "Happy" all keep the list up
 // FACE_HEARD = "Happy, show what you hear": the heard text instead of the face (see "heard text" below)
 // FACE_WIFI = connecting: the known Wi-Fi networks, the one being tried in yellow (see connectWifi)
+// FACE_HELP = "Happy, show help": the voice commands instead of the face (see drawHelpScreen)
 enum Face { FACE_SLEEP, FACE_IDLE, FACE_LISTEN, FACE_THINK, FACE_SPEAK, FACE_SAD, FACE_SETTINGS, FACE_HEARD,
-            FACE_WIFI };
+            FACE_WIFI, FACE_HELP };
 volatile Face face = FACE_SLEEP; // set by the main loop, drawn by faceTask
 volatile float mouthOpen = 0;    // 0..1, how loud Happy is speaking right now
 volatile bool settingsShown = false;   // the settings list is up; faceTask shows it for every face but FACE_SPEAK
@@ -285,6 +288,7 @@ int heardHead = 0, heardCount = 0;
 volatile uint32_t heardSeq = 0;          // +1 per utterance, so faceTask redraws
 int heardAdded = 0;                      // px of new text faceTask hasn't scrolled in yet
 volatile bool heardShown = false;
+volatile bool helpShown = false;         // "Happy, show help": the command list instead of the face
 portMUX_TYPE heardMux = portMUX_INITIALIZER_UNLOCKED;
 
 // The Wi-Fi screen while Happy connects: the networks of WIFI_LIST, one per row. Yellow = the one
@@ -687,6 +691,37 @@ void drawHeardScreen(int bottom, int scroll) {
   clipBottom = 127;
 }
 
+// The help screen (FACE_HELP, "Happy, show help"): the voice commands Happy reacts to, one per
+// line (at most 21 characters). The fixed ones (show / hide / clear) skip the AI; the rest are
+// examples of what the AI understands (settings and head moves).
+const char* const HELP_LINES[] = {
+  "Say \"Happy,\" then:",
+  "show settings",
+  "show wifi signal",
+  "show sound level",
+  "show what you hear",
+  "hide help/signal/...",
+  "clear screen",
+  "louder / quieter",
+  "wait longer/shorter",
+  "look left/right/up",
+  "nod, shake, tilt",
+  "reset settings",
+};
+const int HELP_COUNT = sizeof(HELP_LINES) / sizeof(HELP_LINES[0]);
+
+// Lines 9 px apart, down to 8 px if the bars or the notice take room; what still doesn't fit
+// (the last lines) is left out. `bottom` = the last row it may use.
+void drawHelpScreen(int bottom) {
+  drawText(40, 1, "Help", SMILE, 2);
+  const int top = 20;
+  const int lineH = constrain((bottom + 1 - top) / HELP_COUNT, 8, 9);
+  clipBottom = bottom;
+  for (int i = 0; i < HELP_COUNT && top + i * lineH + 7 <= bottom; i++)
+    drawText(1, top + i * lineH, HELP_LINES[i], i == 0 ? HEARD_HINT : TEXT);
+  clipBottom = 127;
+}
+
 // How many of the 10 bars a reading fills (0 = not connected).
 int signalBars(int dbm) {
   if (dbm == 0) return 0;
@@ -825,6 +860,12 @@ void drawFace(Face f, bool blink, int mouth, int dots, int look, bool notice, fl
     case FACE_WIFI:                                // connecting: the known networks
       drawWifiScreen(dots);
       break;
+    case FACE_HELP: {                              // "Happy, show help"
+      int bottom = barRows() ? barsTop() - 1 : 127;                 // above the bars...
+      if (notice) bottom = (barRows() ? barsTop() - 9 : 119) - 2;   // ...and the notice line
+      drawHelpScreen(bottom);
+      break;
+    }
   }
   if (apHintShown(f)) {
     drawApHint();                // instead of the notice and the bars, which would sit on top of it
@@ -869,6 +910,7 @@ void faceTask(void*) {
     Face f = face;
     if (f == FACE_WIFI) {}                                     // connecting: always the network list
     else if (settingsShown && f != FACE_SPEAK) f = FACE_SETTINGS;   // the list stays until Happy speaks
+    else if (helpShown) f = FACE_HELP;                         // the command list, even while speaking
     else if (heardShown) f = FACE_HEARD;                       // the heard text, even while speaking
     unsigned long now = millis();
     portENTER_CRITICAL(&heardMux);                             // new heard text: scroll it in
@@ -2086,14 +2128,21 @@ bool talkToHappyLocked(size_t samples, bool needName) {
   // "Happy, show / hide what you hear": the heard text instead of the face, or the face again.
   if (show == "hear" || show == "hide_hear") {
     heardShown = show == "hear";
+    if (heardShown) helpShown = false;       // one full screen at a time
     Serial.println(heardShown ? "Heard text: on" : "Heard text: off");
+  }
+  // "Happy, show / hide help": the list of voice commands instead of the face, or the face again
+  if (show == "help" || show == "hide_help") {
+    helpShown = show == "help";
+    if (helpShown) heardShown = false;
+    Serial.println(helpShown ? "Help: on" : "Help: off");
   }
   // "Happy, clear screen" / "hide all": everything off, the plain face again (the settings list
   // goes too, as showSettings is false)
   if (show == "clear") {
-    heardShown = signalShown = levelShown = false;
+    heardShown = helpShown = signalShown = levelShown = false;
     noticeUntil = millis();
-    Serial.println("Display cleared: heard text, bars and notice off");
+    Serial.println("Display cleared: help, heard text, bars and notice off");
   }
 
   // download the whole answer first, then play it (no gaps if Wi-Fi stutters)
