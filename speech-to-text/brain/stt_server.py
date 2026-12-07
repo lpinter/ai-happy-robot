@@ -16,7 +16,9 @@ Endpoints:
                 "help" / "hide_help" = show the voice commands Happy knows instead of the face / hide them,
                 "clear" = back to the plain face: hides the help page, the heard text, the settings list,
                 the signal and level bars and the settings-change notice,
-                "see" = "what do you see": after speaking, take a photo and POST it to /see)
+                "see" = "what do you see": after speaking, take a photo and POST it to /see,
+                "look_around" = "look around": after speaking, take a photo to the left, ahead and
+                right and POST them to /see together)
                 request header X-Happy-Wake: 1 -> only answer if the text contains a wake word
                 (hands-free mode); otherwise the response is empty with X-Happy-Ignored: 1
                 request header X-Happy-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
@@ -24,7 +26,9 @@ Endpoints:
                 request header X-Happy-Robot: "furby" -> which robot is talking (none = happy)
   POST /see   JPEG photo in (Content-Type: image/jpeg) -> what Happy sees, spoken: the same answer
                 as /talk (X-Happy-Reply, X-Happy-Head). The robot sends it after a "see" answer;
-                Gemma looks at the photo and answers the question that asked for it
+                Gemma looks at the photo and answers the question that asked for it.
+                Several photos ("look around"): the JPEGs one after the other, with request header
+                X-Happy-Photos: "left=31234,ahead=29876,right=33012" (where each was taken, its bytes)
   POST /stt   audio in -> JSON {"text": ..., "reply": ...}  (no speech, handy for debugging)
   POST /chat  {"text": "..."} -> JSON reply                  (tests LM Studio without a mic)
   POST /say   {"text": "..."} -> WAV file                    (tests the voice; add "chat": true to
@@ -69,6 +73,10 @@ bars, the settings-change notice) and brings the face back.
 X-Happy-Show: see; the robot turns its camera on, takes one photo, turns it off again and POSTs the
 photo to /see. Gemma (it must be a model that takes images) looks at it and the robot speaks what it
 sees. The last photo is kept as last_photo.jpg next to the recordings.
+"Happy, look around and tell me where you are" (or "where are you", "what's around you"): the answer
+is "Let me look around." with X-Happy-Show: look_around; the robot turns its head left, straight
+ahead and right, takes a photo at each and POSTs all three to /see. Gemma says where Happy is. They
+are kept as last_photo_left.jpg, last_photo_ahead.jpg and last_photo_right.jpg.
 
 Audio in (/talk and /stt):
   * Content-Type: application/octet-stream -> raw PCM, 16 kHz, 16-bit LE, mono (ESP32)
@@ -242,6 +250,14 @@ Left and right are YOUR left and right. End with center unless they asked you to
 This tag is the one exception to the rule about special symbols: it is removed before you speak.
 Never mention the tag, and only move your head when asked.
 
+## Your camera
+Your camera is in your head, so it turns with it: you see in the direction your head is facing.
+You can look around and take pictures of your surroundings to see where you are and what is
+around you. When the person asks what you see, you take a photo and get it with their question.
+When they ask you to look around or where you are, you turn your head left, straight ahead and
+right, take a photo in each direction, and get them all.
+If you want to look at something, ask them to ask you "what do you see?" or "look around".
+
 Example:
 Person: {name}, turn your head left and right.
 You: Sure, watch this! Did you see me look around?
@@ -321,6 +337,37 @@ LOOK_REPLY = "Let me look."
 LOOK_NOTE = ("\n\n(The attached photo is what your camera sees right now, taken just after you said "
              "\"Let me look.\". Answer as if you are looking with your own eyes: say what you see, "
              "briefly, in your own style. Don't call it a photo or an image.)")
+# "Happy, look around (and tell me where you are)", "where are you", "what's around you": the robot
+# turns its head left, straight ahead and right, takes a photo at each and sends them all to /see
+# (X-Happy-Show: look_around), and the AI tells where it is. Checked before LOOK_COMMAND.
+LOOK_AROUND_COMMAND = re.compile(r"\blook(ing)?\s+around\b"
+                                 r"|\bwhere\s+are\s+(you|u|we)\b(?!\s+(from|going|headed|off))"
+                                 r"|\bwhat('s|\s+is)\s+around\s+(you|u|us|here)\b", re.I)
+LOOK_AROUND_REPLY = "Let me look around."
+PHOTO_PLACES = {"left": "to your left", "ahead": "straight ahead", "right": "to your right"}
+LOOK_AROUND_NOTE = ("\n\n(You just turned your head and took one photo in each direction with the camera "
+                    "in your head; they are attached in this order: {places}. Answer as if you looked "
+                    "around with your own eyes: say where you are (what kind of room or place) and "
+                    "what is around you, briefly, in your own style. Don't call them photos or images.)")
+
+
+def split_photos(body: bytes, header: str):
+    """The JPEGs a /see request brings, as [(place, jpeg)]; None if they aren't JPEGs.
+    No header: the whole body is one photo (place ""). X-Happy-Photos "left=31234,ahead=29876,...":
+    the photos one after the other, each this many bytes."""
+    if not header:
+        return [("", body)] if body[:2] == b"\xff\xd8" else None   # every JPEG starts with FF D8
+    photos, at = [], 0
+    for part in header.split(","):
+        place, _, size = part.strip().partition("=")
+        if not size.isdigit():
+            return None
+        jpeg = body[at:at + int(size)]
+        at += int(size)
+        if len(jpeg) != int(size) or jpeg[:2] != b"\xff\xd8":
+            return None
+        photos.append((place.strip().lower() or "photo", jpeg))
+    return photos or None
 LOOK_FAILED = "Sorry, I can't see right now."
 
 
@@ -651,18 +698,25 @@ def system_prompt(robot: Robot, settings: dict = None) -> str:
 
 # ---------------------------------------------------------------- the brain (LM Studio)
 
-def ask_llm(robot: Robot, text: str, settings: dict = None, image: bytes = None) -> dict:
+def ask_llm(robot: Robot, text: str, settings: dict = None, photos: list = None) -> dict:
     """Send what the person said to Gemma in LM Studio (OpenAI-compatible API), with the robot's
     personality, memory and conversation so far.
     settings: the robot's current settings (name -> (value, low, high)), so it can change them;
     None = the ones it reported last.
-    image: a JPEG photo from the robot's camera to look at with the text (the model must take images)."""
+    photos: JPEG photos from the robot's camera to look at with the text (the model must take images),
+    as [(place, jpeg)]: one with place "" = "what do you see?"; several = "look around", with places
+    "left" / "ahead" / "right"."""
     settings = settings if settings is not None else robot.settings
     content = text
-    if image:
-        url = "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
-        content = [{"type": "text", "text": text + LOOK_NOTE},
-                   {"type": "image_url", "image_url": {"url": url}}]
+    if photos:
+        if len(photos) == 1 and not photos[0][0]:
+            note = LOOK_NOTE
+        else:
+            note = LOOK_AROUND_NOTE.format(places=", ".join(PHOTO_PLACES.get(p, p) for p, _ in photos))
+        content = [{"type": "text", "text": text + note}] + \
+                  [{"type": "image_url",
+                    "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")}}
+                   for _, jpeg in photos]
     with robot.history_lock:
         messages = [{"role": "system", "content": system_prompt(robot, settings)}] + robot.history + \
                    [{"role": "user", "content": content}]
@@ -702,7 +756,9 @@ def ask_llm(robot: Robot, text: str, settings: dict = None, image: bytes = None)
                               + (f"\n[SET: {', '.join(changes)}]" if changes else "")
     with robot.history_lock:
         # the photo itself isn't kept (too big to send every time): only that there was one
-        robot.history.extend([{"role": "user", "content": text + (" [you looked with your camera]" if image else "")},
+        looked = "" if not photos else " [you looked with your camera]" if len(photos) == 1 \
+            else " [you turned your head and looked around with your camera]"
+        robot.history.extend([{"role": "user", "content": text + looked},
                               {"role": "assistant", "content": remembered_reply}])
         del robot.history[:-2 * args.history]   # keep the last N exchanges
     result = {"reply": reply, "seconds_llm": round(time.time() - t0, 2)}
@@ -860,6 +916,13 @@ class Handler(BaseHTTPRequestHandler):
             result.update(reply=reply, show=show)
             print(f"{me} {reply}  (display: {show})")
             return result
+        if result["text"] and LOOK_AROUND_COMMAND.search(result["text"]):
+            # a fixed command, no AI yet: the robot says "Let me look around.", turns its head and
+            # sends a photo from each direction to /see
+            robot.look_question = result["text"]
+            result.update(reply=LOOK_AROUND_REPLY, show="look_around")
+            print(f"{me} {LOOK_AROUND_REPLY}  (camera: look around)")
+            return result
         if result["text"] and LOOK_COMMAND.search(result["text"]):
             # a fixed command, no AI yet: the robot says "Let me look.", then sends a photo to /see
             robot.look_question = result["text"]
@@ -967,23 +1030,29 @@ class Handler(BaseHTTPRequestHandler):
                     "X-Happy-Ignored": "1" if result.get("ignored") else "0"})
 
     def _see(self):
-        """The photo the robot took after "what do you see?": Gemma looks at it and answers."""
+        """The photo the robot took after "what do you see?", or the photos after "look around"
+        (the JPEGs one after the other, X-Happy-Photos: "left=31234,ahead=29876,right=33012" = where
+        each was taken and how many bytes it is): Gemma looks at them and answers."""
         robot = self._robot()
         if robot is None:
             return
-        photo = self._read_body()
-        if photo[:2] != b"\xff\xd8":   # every JPEG starts with FF D8
-            return self._send_json(400, {"error": "send a JPEG photo (Content-Type: image/jpeg)"})
-        if robot.recordings:   # keep it, to see what the robot saw
-            Path(robot.recordings, "last_photo.jpg").write_bytes(photo)
-        question = robot.look_question or "What do you see?"
+        body = self._read_body()
+        photos = split_photos(body, self.headers.get("X-Happy-Photos"))
+        if photos is None:
+            return self._send_json(400, {"error": "send JPEG photos (Content-Type: image/jpeg; several: "
+                                                  "one after the other, with X-Happy-Photos: place=bytes,...)"})
+        if robot.recordings:   # keep them, to see what the robot saw
+            for place, jpeg in photos:
+                Path(robot.recordings, f"last_photo{'_' + place if place else ''}.jpg").write_bytes(jpeg)
+        question = robot.look_question or ("Where are you?" if photos[0][0] else "What do you see?")
         who = self.headers.get("Cf-Connecting-IP") or self.client_address[0]
-        print(f"[{robot.name} {who}] photo, {len(photo) // 1024} KB\n  you    : {question}")
+        listed = ", ".join(f"{p or 'photo'} {len(j) // 1024} KB" for p, j in photos)
+        print(f"[{robot.name} {who}] {listed}\n  you    : {question}")
         result = {"text": ""}   # no new words heard: the robot keeps its "heard" log as it is
         if args.no_llm:
             result["llm_error"] = "--no-llm"
         else:
-            result.update(ask_llm(robot, question, {}, image=photo))   # {}: no setting changes from a photo
+            result.update(ask_llm(robot, question, {}, photos=photos))   # {}: no setting changes from a photo
         print(f"  {robot.name:<7}: {result.get('reply') or result.get('llm_error')}")
         self._send_speech(robot, result, result.get("reply") or LOOK_FAILED)
 

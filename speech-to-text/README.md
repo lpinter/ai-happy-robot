@@ -533,6 +533,12 @@ whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `
   can't, Happy says "Sorry, I can't see right now." and the server log shows why. The last photo is
   saved as `last_photo.jpg` next to `last_recording.wav`. No camera? Set `USE_CAMERA = false` in
   the sketch
+- Where Happy is: "Happy, look around and tell me where you are" (or "where are you", "what's
+  around you") makes Happy say "Let me look around." The camera is in its head, so it turns its
+  head left, straight ahead and right (`LOOK_AROUND_PAN` degrees) and takes a photo at each spot,
+  then turns back and sends all three to `/see` together. Gemma says what kind of place it is and
+  what's around. The photos are saved as `last_photo_left.jpg`, `last_photo_ahead.jpg` and
+  `last_photo_right.jpg`. Without servos it takes one photo straight ahead
 - Every change also shows on the bottom line of the display for 30 seconds (`NOTICE_MS`), e.g.
   `volume 70 -> 50` (name in cyan, values in orange), or `settings reset`. Not while the settings
   list is up, as that shows the new value itself

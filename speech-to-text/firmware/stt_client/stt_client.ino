@@ -57,6 +57,10 @@
 // sees, so you can get into the picture, with a bar of dashes that's full when the photo is taken.
 // Then the camera goes off again and the photo goes to the PC's /see. Gemma looks at it and Happy
 // says what it sees (see "camera" below).
+// "Happy, look around and tell me where you are" (or "where are you", "what's around you"): Happy
+// says "Let me look around.", turns its camera on, turns its head left, straight ahead and right,
+// takes a photo at each, then turns back and sends the three photos to /see together. Gemma tells
+// where Happy is and what is around it (see lookAround below).
 //
 // Board: ESP32S3 Dev Module, Flash 16MB, PSRAM "OPI PSRAM" (needed for the buffers).
 // Core:  esp32 by Espressif 3.x (uses ESP_I2S.h, same as mic_test and amp_test).
@@ -243,6 +247,7 @@ volatile uint32_t previewSeq = 0;      // +1 per new frame, so faceTask redraws
 volatile int previewPercent = 0;       // how full the bar of dashes is (100 = the photo is taken)
 volatile bool previewThinking = false; // the photo is taken and the PC is looking at it: it stays up,
                                        // with "Thinking..." under it, until Happy speaks
+volatile bool previewAround = false;   // "look around": the label says so instead of "Look at me"
 
 // When a voice command changes a setting, the bottom line of the display shows e.g. "volume 70 -> 50"
 // for NOTICE_MS (over every face but the settings list, which shows the new value itself).
@@ -393,6 +398,11 @@ volatile float gazeAngle = 0;          // where the last sound came from
 volatile unsigned long gazeUntil = 0;  // millis() until which the eyes look at gazeAngle
 volatile float facePan = 0;            // where the head rests when it isn't busy (set when Happy answers)
 volatile float headPanNow = 0;         // where the head is turned right now (written by neckTask)
+// "look around": while neckLooking, the head may move even though Happy isn't thinking or speaking,
+// and turns to lookPan instead of facePan; neckArrived = it got there (written by neckTask)
+volatile bool  neckLooking = false;
+volatile float lookPan = 0;
+volatile bool  neckArrived = false;
 int16_t dirL[DIR_WINDOW], dirR[DIR_WINDOW];   // loud sound collected from both mics
 size_t dirN = 0;
 int dirCount = 0;                      // how many directions have been measured so far
@@ -720,6 +730,7 @@ const char* const HELP_LINES[] = {
   "show sound level",
   "show what you hear",
   "what do you see",
+  "look around",
   "hide help/signal/...",
   "clear screen",
   "louder / quieter",
@@ -868,6 +879,7 @@ void drawPreviewScreen(int dots) {
   char label[24];
   if (previewThinking) snprintf(label, sizeof(label), "Thinking%.*s", dots, "...");
   else if (pct >= 100) snprintf(label, sizeof(label), "Got it! 100%%");
+  else if (previewAround) snprintf(label, sizeof(label), "Looking around %d%%", pct);
   else            snprintf(label, sizeof(label), "Look at me... %d%%", pct);
   drawText(1, 115, label, TEXT);
 }
@@ -1402,7 +1414,8 @@ void neckTask(void*) {
     }
     // the head moves only while Happy thinks or speaks; any other time (waiting, listening, sad)
     // it stays still with the pulses off, so the servo noise never gets into the microphones
-    bool still = f != FACE_THINK && f != FACE_SPEAK;
+    bool looking = neckLooking;            // "look around": move now, whatever the face
+    bool still = f != FACE_THINK && f != FACE_SPEAK && !looking;
     if (still) cmdN = 0;                   // drop leftover head moves
     if (cmdN && now >= cmdEnd) {
       if (++cmdI < cmdN) cmdEnd = now + cmd[cmdI].ms;
@@ -1411,7 +1424,8 @@ void neckTask(void*) {
 
     bool speaking = f == FACE_SPEAK;
     // the resting place: home, except servo 1 stays turned toward the last person Happy answered
-    float rest[3] = {facePan, 0, 0};
+    // (looking around: where it should look right now)
+    float rest[3] = {looking ? lookPan : facePan, 0, 0};
     float restDeg[3];
     for (int i = 0; i < NUM_SERVOS; i++)
       restDeg[i] = constrain(SERVO_HOME[i] + constrain(rest[i], -NECK_RANGE[i], NECK_RANGE[i]), SERVO_MIN[i], SERVO_MAX[i]);
@@ -1419,6 +1433,7 @@ void neckTask(void*) {
     for (int i = 0; i < NUM_SERVOS; i++)
       if (fabsf(pos[i] - restDeg[i]) > 0.3f || fabsf(mid[i] - restDeg[i]) > 0.3f) atHome = false;
     headPanNow = pos[0] - SERVO_HOME[0];
+    neckArrived = atHome;
 
     // not thinking/speaking, or nothing to do: pulses off, servos silent and drawing no power
     if (still || (!speaking && !cmdN && atHome)) {
@@ -2221,25 +2236,23 @@ void showPreview(const camera_fb_t* photo, int percent) {
   previewPercent = percent;
 }
 
-// Turns the camera on, shows what it sees on the display for CAMERA_PREVIEW_MS (with the bar of
+// With the camera already on: shows what it sees on the display for previewMs (with the bar of
 // dashes growing to 100%), then takes one photo (nullptr = failed) and leaves it on the display.
-// Give it back with esp_camera_fb_return() and turn the camera off with esp_camera_deinit().
-camera_fb_t* takePhoto() {
-  if (!cameraOn()) return nullptr;
+// Give it back with esp_camera_fb_return().
+camera_fb_t* snapPhoto(int previewMs) {
   previewPercent = 0;
   previewThinking = false;
   face = SHOW_FACE ? FACE_PREVIEW : FACE_LISTEN;
   unsigned long t0 = millis();
-  for (unsigned long gone; (gone = millis() - t0) < (unsigned long)CAMERA_PREVIEW_MS;) {
+  for (unsigned long gone; (gone = millis() - t0) < (unsigned long)previewMs;) {
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) break;
-    if (SHOW_FACE) showPreview(fb, gone * 100 / CAMERA_PREVIEW_MS);
+    if (SHOW_FACE) showPreview(fb, gone * 100 / previewMs);
     esp_camera_fb_return(fb);
   }
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     Serial.println("Camera: no frame");
-    esp_camera_deinit();
     return nullptr;
   }
   if (SHOW_FACE) {
@@ -2249,40 +2262,48 @@ camera_fb_t* takePhoto() {
   return fb;
 }
 
-// After "Let me look.": takes a photo and sends it to the PC's /see (the address of /talk with /see
-// at the end), which answers like /talk does: Happy says what it sees. Returns true if it answered.
-bool lookAndTell() {
-  if (!USE_CAMERA) {
+// Turns the camera on and takes one photo after CAMERA_PREVIEW_MS (see snapPhoto). nullptr = failed
+// (the camera is off again). Give it back with esp_camera_fb_return() and turn the camera off with
+// esp_camera_deinit().
+camera_fb_t* takePhoto() {
+  if (!cameraOn()) return nullptr;
+  camera_fb_t* fb = snapPhoto(CAMERA_PREVIEW_MS);
+  if (!fb) esp_camera_deinit();
+  return fb;
+}
+
+// No camera, or it failed: say so on the display. Always false (= Happy didn't answer).
+bool cameraProblem(bool failed) {
+  if (!failed) {
     Serial.println("No camera (USE_CAMERA = false)");
     setProblem("No camera:", "USE_CAMERA is false", true);
     face = restingFace();
     return false;
   }
-  face = FACE_LISTEN;            // eyes wide while looking; the servos rest, so the photo isn't blurred
-                                 // (takePhoto then shows the camera's picture instead)
-  Serial.println("Camera: on, taking a photo...");
-  camera_fb_t* fb = takePhoto();
-  if (!fb) {
-    setProblem("Camera failed:", "see Serial Monitor", true);
-    face = FACE_SAD;
-    delay(1500);
-    face = restingFace();
-    return false;
-  }
-  Serial.printf("Camera: %ux%u photo, %u bytes, sending...\n", fb->width, fb->height, fb->len);
-  if (SHOW_FACE) previewThinking = true;   // the photo stays up while the PC looks at it
+  setProblem("Camera failed:", "see Serial Monitor", true);
+  face = FACE_SAD;
+  delay(1500);
+  face = restingFace();
+  return false;
+}
+
+// Sends photos to the PC's /see (the address of /talk with /see at the end), which answers like
+// /talk does, and speaks the answer. One photo: body = the JPEG, photos = "". Several: body = the
+// JPEGs one after the other, photos = where each was taken and how long it is ("left=31234,ahead=...").
+// done() runs right after the upload (turns the camera off). Returns true if Happy answered.
+bool sendToSee(const uint8_t* body, size_t bodyLen, const String& photos, void (*done)()) {
+  if (SHOW_FACE) previewThinking = true;   // the (last) photo stays up while the PC looks at it
   else face = FACE_THINK;
   NetworkClientSecure tls;
   HTTPClient http;
   String url = serverUrl();
   if (url.endsWith("/talk")) url = url.substring(0, url.length() - 5) + "/see";
   beginRequest(tls, http, url, "image/jpeg");
+  if (photos.length()) http.addHeader("X-Happy-Photos", photos);
   const char* keys[] = {"X-Happy-Reply", "X-Happy-Head"};
   http.collectHeaders(keys, 2);
-  int code = http.POST(fb->buf, fb->len);
-  esp_camera_fb_return(fb);
-  esp_camera_deinit();           // camera off until the next "what do you see?"
-  Serial.println("Camera: off");
+  int code = http.POST((uint8_t*)body, bodyLen);
+  done();
   if (code != 200) {
     requestFailed(http, code, url);
     return false;
@@ -2306,6 +2327,100 @@ bool lookAndTell() {
   playReply(got);
   face = restingFace();
   return true;
+}
+
+// After "Let me look.": takes a photo and sends it to /see: Happy says what it sees.
+// Returns true if it answered.
+camera_fb_t* seeFb = nullptr;    // the photo being sent (given back once it's uploaded)
+bool lookAndTell() {
+  if (!USE_CAMERA) return cameraProblem(false);
+  face = FACE_LISTEN;            // eyes wide while looking; the servos rest, so the photo isn't blurred
+                                 // (takePhoto then shows the camera's picture instead)
+  previewAround = false;
+  Serial.println("Camera: on, taking a photo...");
+  seeFb = takePhoto();
+  if (!seeFb) return cameraProblem(true);
+  Serial.printf("Camera: %ux%u photo, %u bytes, sending...\n", seeFb->width, seeFb->height, seeFb->len);
+  return sendToSee(seeFb->buf, seeFb->len, "", [] {
+    esp_camera_fb_return(seeFb);
+    seeFb = nullptr;
+    esp_camera_deinit();         // camera off until the next "what do you see?"
+    Serial.println("Camera: off");
+  });
+}
+
+// "Happy, look around": the head turns left, straight ahead and right with the camera on, one
+// photo at each. The camera is in the head, so each photo shows that direction.
+const float  LOOK_AROUND_PAN = 30;          // degrees to each side (at most NECK_RANGE[0])
+const int    LOOK_AROUND_PREVIEW_MS = 1200; // before the 2nd and 3rd photo: the head has stopped and
+                                            // the exposure settles (the 1st waits CAMERA_PREVIEW_MS)
+const size_t LOOK_AROUND_MAX = 600 * 1024;  // room for the three JPEGs (PSRAM; ~30-80 KB each)
+uint8_t* aroundBuf = nullptr;
+
+// Looking around: turns the head to pan (degrees, + = Happy's left) and waits until it's there
+// (at most 4 s). The head moves even though Happy isn't thinking or speaking (neckLooking).
+void turnHeadTo(float pan) {
+  lookPan = pan;
+  neckLooking = true;
+  delay(100);                    // a few neckTask frames, so neckArrived is about the new goal
+  for (unsigned long t0 = millis(); !neckArrived && millis() - t0 < 4000;) delay(20);
+}
+
+// After "Let me look around.": takes the photos, turns back and sends them all to /see: Happy says
+// where it is. Without servos it takes one photo straight ahead. Returns true if it answered.
+bool lookAround() {
+  if (!USE_CAMERA) return cameraProblem(false);
+  bool canTurn = USE_SERVOS && ANIMATE_NECK;
+  if (!aroundBuf) aroundBuf = (uint8_t*)ps_malloc(LOOK_AROUND_MAX);
+  if (!aroundBuf) {
+    Serial.println("Look around: no memory for the photos");
+    return cameraProblem(true);
+  }
+  face = FACE_LISTEN;
+  previewAround = true;
+  Serial.println("Camera: on, looking around...");
+  if (!cameraOn()) {
+    previewAround = false;
+    return cameraProblem(true);
+  }
+  float pan = fminf(LOOK_AROUND_PAN, NECK_RANGE[0]);
+  struct Spot { const char* name; float pan; };
+  const Spot spots[] = {{"left", pan}, {"ahead", 0}, {"right", -pan}};
+  int count = canTurn ? 3 : 1;
+  size_t used = 0;
+  String photos;                 // "left=31234,ahead=29876,right=33012"
+  for (int i = 0; i < count; i++) {
+    const Spot& s = canTurn ? spots[i] : spots[1];
+    if (canTurn) turnHeadTo(s.pan);
+    camera_fb_t* fb = snapPhoto(i == 0 ? CAMERA_PREVIEW_MS : LOOK_AROUND_PREVIEW_MS);
+    if (!fb) break;
+    if (used + fb->len <= LOOK_AROUND_MAX) {
+      memcpy(aroundBuf + used, fb->buf, fb->len);
+      used += fb->len;
+      if (photos.length()) photos += ",";
+      photos += String(s.name) + "=" + String((unsigned)fb->len);
+      Serial.printf("Camera: %s, %u bytes\n", s.name, fb->len);
+    } else {
+      Serial.printf("Camera: %s photo too big (%u bytes), left out\n", s.name, fb->len);
+    }
+    esp_camera_fb_return(fb);
+  }
+  if (canTurn) lookPan = facePan;   // turn back to where it was looking, while the PC thinks
+  if (!used) {
+    esp_camera_deinit();
+    if (canTurn) turnHeadTo(facePan);
+    neckLooking = false;
+    previewAround = false;
+    return cameraProblem(true);
+  }
+  Serial.printf("Camera: sending %s...\n", photos.c_str());
+  bool answered = sendToSee(aroundBuf, used, photos, [] {
+    esp_camera_deinit();         // camera off until the next look
+    Serial.println("Camera: off");
+    neckLooking = false;         // back to moving only while thinking or speaking
+  });
+  previewAround = false;
+  return answered;
 }
 
 // Sends the recording. needName = the server should only answer if it hears "Happy".
@@ -2418,6 +2533,9 @@ bool talkToHappyLocked(size_t samples, bool needName) {
 
   // "Happy, what do you see?": after "Let me look." it takes a photo and sends it to /see
   bool look = show == "see";
+  // "Happy, look around (and tell me where you are)": after "Let me look around." it turns its head
+  // left, ahead and right, takes a photo at each and sends them to /see
+  bool around = show == "look_around";
 
   // download the whole answer first, then play it (no gaps if Wi-Fi stutters)
   int len = http.getSize();
@@ -2425,6 +2543,7 @@ bool talkToHappyLocked(size_t samples, bool needName) {
     Serial.println("(nothing to say)");
     http.end();
     if (look) return lookAndTell();
+    if (around) return lookAround();
     if (showSettings) settingsShown = true;
     face = restingFace();
     return showSettings;
@@ -2438,6 +2557,7 @@ bool talkToHappyLocked(size_t samples, bool needName) {
   settingsShown = showSettings;  // any other answer brings the face back
   face = restingFace();
   if (look) lookAndTell();
+  if (around) lookAround();
   return true;
 }
 
