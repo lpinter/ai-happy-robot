@@ -40,7 +40,7 @@
 // Settings by voice: "Happy, speak a bit quieter" changes the volume and saves it in the ESP32's
 // flash, so it's kept after a restart (see "settings you can change by voice" below).
 // "Happy, show settings" lists the setting names and values on the display instead of the face
-// (changed ones in orange), until Happy speaks again.
+// (changed ones in orange), each with its range and default, until Happy speaks again.
 // "Happy, show wifi signal" puts 10 signal bars along the bottom of the display (red = weak,
 // yellow = ok, green = good), updated every second, until "Happy, hide wifi signal".
 // "Happy, show voice level" does the same for the mic level, 10 times a second (red = silence,
@@ -211,7 +211,7 @@ const uint16_t SMILE = 0xFD20;   // orange
 
 const uint16_t TEXT  = 0xFFFF;   // white
 
-// FACE_SETTINGS = "Happy, show settings": the setting names and values instead of the face,
+// FACE_SETTINGS = "Happy, show settings": the setting names, values, ranges and defaults instead of the face,
 // until Happy knows you talked to it (the server's answer comes back, just before it speaks):
 // listening, thinking, errors and talk without "Happy" all keep the list up
 // FACE_HEARD = "Happy, show what you hear": the heard text instead of the face (see "heard text" below)
@@ -1000,26 +1000,24 @@ const float HEAD_LIFT = 18.0f;       // degrees for "up" / "down"              (
 const float HEAD_TILT = 14.0f;       // degrees for "tilt left" / "tilt right" (stays within NECK_RANGE[2])
 
 // ------------------------------------------------------------------ settings you can change by voice
-// "Happy, speak a bit quieter", "Happy, wait longer before you answer", "Happy, stop turning toward
-// me": the AI adds [SET: volume=50] to its answer, the server sends it in the X-Happy-Set header, and
+// "Happy, speak a bit quieter", "Happy, wait longer before you answer", "Happy, be less sensitive":
+// the AI adds [SET: volume=50] to its answer, the server sends it in the X-Happy-Set header, and
 // Happy saves the new value in its flash (NVS, via the Preferences library). Saved values are kept
 // after a restart and after uploading a new sketch (unless "Erase All Flash Before Sketch Upload" is
 // on). "Happy, reset your settings" goes back to the defaults: the constants VOLUME, SILENCE_MS, ...
 // Every request tells the server the current values and their ranges (X-Happy-Settings), so the AI
 // knows what "a bit louder" means. The server's log and the Serial Monitor show every change.
-// To add a setting: a volatile float here, a row in SETTINGS[], and a line in SETTING_HELP in
-// stt_server.py (that's what tells the AI what the setting does).
-volatile float volumeNow, pauseNow, followUpNow, wakeLevelNow, nodNow, swayNow, headSpeedNow, turnToVoiceNow;
-struct Setting { const char* name; volatile float* value; float def, lo, hi; bool onOff; };
-const Setting SETTINGS[] = {   // names: at most 15 characters (NVS keys)
-  {"volume",        &volumeNow,      VOLUME,                 0,                  100,  false},  // %
-  {"pause",         &pauseNow,       SILENCE_MS / 1000.0f,   0.3f,               5,    false},  // s of quiet that end a recording
-  {"follow_up",     &followUpNow,    FOLLOW_UP_MS / 1000.0f, 0,                  30,   false},  // s to reply without the name
-  {"wake_level",    &wakeLevelNow,   MIN_LEVEL,              END_MIN_LEVEL + 50, 1500, false},  // loudness that starts a recording
-  {"nod",           &nodNow,         SPEAK_NOD,              0,                  20,   false},  // nodding while speaking
-  {"sway",          &swayNow,        SPEAK_SWAY,             0,                  3,    false},  // swaying while speaking
-  {"head_speed",    &headSpeedNow,   MAX_SPEED,              10,                 120,  false},  // degrees per second
-  {"turn_to_voice", &turnToVoiceNow, TURN_TO_SOUND,          0,                  1,    true},   // 1 = on, 0 = off
+// To add a setting: a volatile float here, a row in SETTINGS[] (with a label of at most 21 characters
+// for the display), and a line in SETTING_HELP in stt_server.py (that's what tells the AI what the
+// setting does).
+volatile float volumeNow, pauseNow, followUpNow, wakeLevelNow;
+struct Setting { const char* name; const char* label; volatile float* value; float def, lo, hi; bool onOff; };
+// name: at most 15 characters (NVS key); label: at most 21, for the "show settings" screen
+const Setting SETTINGS[] = {
+  {"volume",     "volume",     &volumeNow,    VOLUME,                 0,                  100,  false},  // %
+  {"pause",      "pause - s wait fr you",      &pauseNow,     SILENCE_MS / 1000.0f,   0.3f,               5,    false},  // s of quiet that end a recording
+  {"follow_up",  "follow up - s no wake",  &followUpNow,  FOLLOW_UP_MS / 1000.0f, 0,                  30,   false},  // s to reply without the name
+  {"wake_level", "wake level - mic sens", &wakeLevelNow, MIN_LEVEL,              END_MIN_LEVEL + 50, 1500, false},  // loudness that starts a recording
 };
 Preferences prefs;
 bool prefsOk = false;            // false = no flash storage: changes work until the next restart
@@ -1123,25 +1121,46 @@ void applySettings(const String& list) {
   }
 }
 
-// The "show settings" screen: a title, then one row per setting, the name on the left (cyan) and
-// the value on the right (white, or orange if it was changed from the default).
+// The "show settings" screen: a title, a grey header row ("now def range"), then two rows per
+// setting: its label (cyan, left-aligned), and under it three right-aligned columns: the current
+// value (white, or orange if it was changed from the default), the default and the allowed range
+// (grey).
+const uint16_t SETTING_DETAIL = 0x8410;  // grey
+const int SETTINGS_COUNT = sizeof(SETTINGS) / sizeof(SETTINGS[0]);
+// The columns are right-aligned to these x, 2 characters apart at their widest: "1500" in now and
+// def, "250-1500" in range (from x 80).
+const int SET_COL_GAP     = 2 * 6;
+const int SET_RANGE_RIGHT = 128;
+const int SET_DEF_RIGHT   = SET_RANGE_RIGHT - 8 * 6 - SET_COL_GAP;   // 68
+const int SET_NOW_RIGHT   = SET_DEF_RIGHT - 4 * 6 - SET_COL_GAP;     // 32
+
 void drawSettingsScreen() {
   drawText(16, 2, "Settings", SMILE, 2);
-  const int count = sizeof(SETTINGS) / sizeof(SETTINGS[0]);
-  const int top = 22;
+  const int head = 20, top = 30;
   const int bottom = barRows() ? barsTop() - 1 : 127;   // leave room for the signal / level bars
-  const int rowH = min(13, (bottom - top) / count);
-  char buf[24];
-  for (int i = 0; i < count; i++) {
+  // a setting = label + values, 9 px apart; 20 px per setting, closer if the bars take room
+  const int blockH = SETTINGS_COUNT > 1 ? min(20, (bottom - top - 16) / (SETTINGS_COUNT - 1)) : 20;
+  drawText(SET_NOW_RIGHT - 18, head, "now", SETTING_DETAIL);
+  drawText(SET_DEF_RIGHT - 18, head, "def", SETTING_DETAIL);
+  drawText(SET_RANGE_RIGHT - 30, head, "range", SETTING_DETAIL);
+  char buf[24], lo[12], hi[12];
+  for (int i = 0; i < SETTINGS_COUNT; i++) {
     const Setting& s = SETTINGS[i];
-    int y = top + i * rowH;
-    snprintf(buf, sizeof(buf), "%s", s.name);
-    for (char* p = buf; *p; p++) if (*p == '_') *p = ' ';      // "turn_to_voice" -> "turn to voice"
-    drawText(2, y, buf, EYES);
-    if (s.onOff) snprintf(buf, sizeof(buf), "%s", *s.value > 0.5f ? "on" : "off");
-    else         snprintf(buf, sizeof(buf), "%g", (double)*s.value);
+    int y = top + i * blockH;
+    drawText(0, y, s.label, EYES);
+    y += 9;
+    formatValue(buf, sizeof(buf), s.onOff, *s.value);
     bool changed = fabsf(*s.value - s.def) > 0.001f;
-    drawText(126 - 6 * (int)strlen(buf), y, buf, changed ? SMILE : TEXT);
+    drawText(SET_NOW_RIGHT - 6 * (int)strlen(buf), y, buf, changed ? SMILE : TEXT);
+    formatValue(buf, sizeof(buf), s.onOff, s.def);
+    drawText(SET_DEF_RIGHT - 6 * (int)strlen(buf), y, buf, SETTING_DETAIL);
+    if (s.onOff) snprintf(buf, sizeof(buf), "on/off");          // "0.3-5", "250-1500"
+    else {
+      formatValue(lo, sizeof(lo), false, s.lo);
+      formatValue(hi, sizeof(hi), false, s.hi);
+      snprintf(buf, sizeof(buf), "%s-%s", lo, hi);
+    }
+    drawText(SET_RANGE_RIGHT - 6 * (int)strlen(buf), y, buf, SETTING_DETAIL);
   }
 }
 
@@ -1261,7 +1280,7 @@ void neckTask(void*) {
     Face f = face;
     unsigned long now = millis();
     float t = now / 1000.0f;
-    const float maxStep = headSpeedNow * 0.02f;   // a setting: it can change any time
+    const float maxStep = MAX_SPEED * 0.02f;
 
     // asked to move the head: these moves take over the servos until they're done
     if (headNew) {
@@ -1308,9 +1327,9 @@ void neckTask(void*) {
     float speech[3] = {0, 0, 0};
     float sway = 0;
     if (speaking) {
-      speech[1] = nodNow * (talk - talkSlow);
+      speech[1] = SPEAK_NOD * (talk - talkSlow);
       speech[0] = 3.0f * sinf(t * 0.9f);
-      sway = 0.8f * swayNow;
+      sway = 0.8f * SPEAK_SWAY;
     }
     // otherwise: done talking, glide back to the resting place
 
@@ -1970,7 +1989,7 @@ bool talkToHappyLocked(size_t samples, bool needName) {
   // and start turning toward it right away, while Happy thinks (neckTask glides there)
   bool heardSide = LOOK_AT_SOUND && (long)(gazeUntil - millis()) > 0;
   float voicePan = constrain(gazeAngle, -NECK_RANGE[0], NECK_RANGE[0]);
-  bool turnToVoice = USE_SERVOS && ANIMATE_NECK && turnToVoiceNow > 0.5f && heardSide;
+  bool turnToVoice = USE_SERVOS && ANIMATE_NECK && TURN_TO_SOUND && heardSide;
   // Waiting for "Happy": turn only once the PC says the words were for Happy, so room sounds
   // that start a recording don't make the head turn there and back. A follow-up is always
   // answered: turn right away, while Happy thinks.

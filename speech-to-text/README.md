@@ -464,7 +464,7 @@ server removes it before speaking, saves the fact, and prints `memory : ...` in 
 ### Settings you can change by voice
 
 Some settings can be changed just by asking: "Happy, speak a bit quieter", "Happy, wait longer
-before you answer", "Happy, stop turning toward me". Happy saves the new value in the ESP32's own
+before you answer", "Happy, be less sensitive". Happy saves the new value in the ESP32's own
 flash memory (NVS), so it keeps it after a restart, a power cut, or uploading a new sketch.
 
 With every recording the robot sends its current settings and their ranges to the PC, so Happy
@@ -479,16 +479,16 @@ before it speaks. So "Is this quieter?" already plays at the new volume.
 | `pause` | `3` | 0.3–5 | Seconds of quiet that end a recording (`SILENCE_MS`) |
 | `follow_up` | `8` | 0–30 | Seconds after an answer when you can reply without saying "Happy" (`FOLLOW_UP_MS`) |
 | `wake_level` | `300` | 250–3000 | How loud a sound must be to start a recording (`MIN_LEVEL`). Higher = less sensitive |
-| `nod` | `8` | 0–20 | How strongly Happy nods while speaking (`SPEAK_NOD`) |
-| `sway` | `1` | 0–3 | How much the head sways while speaking (`SPEAK_SWAY`) |
-| `head_speed` | `60` | 10–120 | The fastest head move, in degrees per second (`MAX_SPEED`) |
-| `turn_to_voice` | `1` | 0/1 | Turn the head toward whoever talks (`TURN_TO_SOUND`) |
+
+How Happy nods and sways while speaking, how fast the head moves and whether it turns toward
+whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `TURN_TO_SOUND`.
 
 - The defaults are the constants in the sketch (shown in brackets). Once a setting has been changed
   by voice, the saved value wins over the constant
 - Go back to the defaults: "Happy, reset your settings"
 - Show them on the display: "Happy, show settings" (or "show me your settings"). The face is
-  replaced by the list of setting names and values (orange = changed from the default) until Happy
+  replaced by a table: for each setting its name, and under it the current value (orange = changed
+  from the default), the default and the allowed range. It stays up until Happy
   knows you talked to it again (just before it answers); it stays up while Happy listens and
   thinks, and when you talk without saying "Happy". This one skips the AI,
   so it's instant

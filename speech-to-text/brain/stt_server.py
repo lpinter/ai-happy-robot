@@ -245,7 +245,7 @@ SETTINGS_RULES = """
 ## Your settings
 Some of how you behave is set by settings saved inside your body, which you keep even when you are
 switched off. When the person asks you to change one of them (speak louder or quieter, wait longer
-before answering, stop turning toward them, ...), add ONE line at the very end of your answer:
+before answering, listen for quieter voices, ...), add ONE line at the very end of your answer:
 [SET: volume=50]
 Change several at once like this: [SET: volume=50, pause=2]. Back to the factory settings: [SET: reset].
 Use only the names below, with a number inside the range shown. For "a bit louder" or "a little
@@ -265,10 +265,6 @@ SETTING_HELP = {   # what each robot setting means, for the AI. The robot define
                  "name (0 = they always have to say your name)",
     "wake_level": "how loud a sound must be to start listening (higher = less sensitive, "
                   "ignores more background noise; lower = hears quieter voices)",
-    "nod": "how strongly you nod along while you speak (0 = no nodding)",
-    "sway": "how much your head sways while you speak (0 = not at all, 1 = normal)",
-    "head_speed": "how fast your head may move, in degrees per second",
-    "turn_to_voice": "1 = turn your head toward the person who speaks to you, 0 = don't",
 }
 ON_OFF = {"on": 1, "yes": 1, "true": 1, "off": 0, "no": 0, "false": 0}
 
