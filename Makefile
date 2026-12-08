@@ -1,4 +1,4 @@
-.PHONY: restart check-server upload serial robots create-robot
+.PHONY: create-scheduled-task restart check-server upload serial robots create-robot
 
 # Robot firmware upload (override on the command line, e.g. make upload happy PORT=COM7)
 PORT   ?= COM3
@@ -14,6 +14,11 @@ ROBOT      ?= $(firstword $(filter $(ROBOTS),$(MAKECMDGOALS)))
 # Restart the Happy Brain server (scheduled task) and free port 8000
 restart:
 	powershell -NoProfile -Command "Stop-ScheduledTask -TaskName 'Happy Brain'; Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object @{Name='Id';Expression='OwningProcess'} -Unique | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2; Start-ScheduledTask -TaskName 'Happy Brain'"
+
+# Create (or replace) the Happy Brain scheduled task: starts the server 30 s after Windows starts
+# (no logon needed; asks for admin via UAC)
+create-scheduled-task:
+	powershell -NoProfile -ExecutionPolicy Bypass -File speech-to-text/brain/install_autostart.ps1
 
 check-server:
 	curl http://localhost:8000/health

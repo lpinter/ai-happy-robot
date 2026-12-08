@@ -4,7 +4,7 @@
 #   3. a serial monitor window on the robot's port (arduino-cli monitor)
 #
 # Run by hand:   powershell -ExecutionPolicy Bypass -File start_happy.ps1
-# Or at logon:   see install_autostart.ps1
+# At start-up:   see install_autostart.ps1
 # Log file:      brain\logs\stt_server.log
 
 param(
@@ -36,7 +36,7 @@ $lms = Join-Path $env:USERPROFILE ".lmstudio\bin\lms.exe"
 if (Test-Path $lms) {
     # lms prints even its success message on stderr; let cmd merge it so PowerShell doesn't treat it as an error
     cmd /c "`"$lms`" server start 2>&1" | ForEach-Object { Say "lms: $_" }
-    # wait until it answers (LM Studio may need a moment after logon)
+    # wait until it answers (LM Studio may need a moment after start-up)
     # (curl.exe, not Invoke-RestMethod, which can hang on localhost in Windows PowerShell 5.1)
     $up = $false
     for ($i = 0; $i -lt 60 -and -not $up; $i++) {
@@ -49,9 +49,39 @@ if (Test-Path $lms) {
 }
 
 # --- 2. stt_server.py ---------------------------------------------------------
-if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
-    Say "Port $Port is already in use - stt_server.py is probably running already. Exiting."
-    exit 0
+$holders = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+             Select-Object -ExpandProperty OwningProcess -Unique)
+if ($holders) {
+    # Something holds the port. Only trust it if it answers /health (a few tries, in case it's
+    # busy with a request); a hung or half-dead leftover would otherwise block the start for good.
+    $healthy = $false
+    for ($i = 0; $i -lt 6 -and -not $healthy; $i++) {
+        $code = curl.exe -s -m 5 -o NUL -w "%{http_code}" "http://localhost:$Port/health"
+        if ($code -eq "200") { $healthy = $true } else { Start-Sleep -Seconds 2 }
+    }
+    if ($healthy) {
+        Say "stt_server.py is already running on port $Port and answers /health. Exiting."
+        exit 0
+    }
+    # Not answering: stop it, but only if it's a leftover stt_server.py - never some other program.
+    foreach ($procId in $holders) {
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction SilentlyContinue
+        if ($p -and $p.CommandLine -match 'stt_server\.py') {
+            Say "Port $Port is held by stt_server.py (PID $procId) that doesn't answer /health - stopping it"
+            Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+        } else {
+            $name = if ($p) { $p.Name } else { "unknown" }
+            Say "Port $Port is held by another program ($name, PID $procId) that doesn't answer /health. Free the port and start again. Exiting."
+            exit 1
+        }
+    }
+    for ($i = 0; $i -lt 10 -and (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue); $i++) {
+        Start-Sleep -Seconds 1
+    }
+    if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
+        Say "Port $Port is still in use after stopping the old server. Exiting."
+        exit 1
+    }
 }
 
 # --- serial monitor ------------------------------------------------------------

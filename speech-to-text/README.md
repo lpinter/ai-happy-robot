@@ -29,7 +29,7 @@ Run all commands in **PowerShell** (Start menu → "PowerShell"), not in the old
 | `brain/stt_server.py` | The PC server: Whisper + LM Studio + Kokoro |
 | `brain/requirements.txt` | Python packages for the server |
 | `brain/start_happy.ps1` | Starts LM Studio's server, then `stt_server.py`, and logs to `brain/logs/stt_server.log` |
-| `brain/install_autostart.ps1` | Makes Windows run `start_happy.ps1` every time you log on |
+| `brain/install_autostart.ps1` | Makes Windows run `start_happy.ps1` 30 s after every start-up |
 | `firmware/stt_client/stt_client.ino` | ESP32 sketch: listens, sends audio, plays the answer, shows Happy's face on the OLED |
 | `robots/happy/personality.md` | Happy's character. Gemma reads it before every answer |
 | `robots/happy/memory.md` | What Happy has learned from you. Gemma reads it before every answer, and Happy adds to it |
@@ -550,12 +550,13 @@ whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `
 - Add your own setting: a variable and a row in `SETTINGS[]` in the sketch, plus a one-line
   description in `SETTING_HELP` in `stt_server.py`
 
-## Step 10: Start everything automatically at logon
+## Step 10: Start everything automatically when Windows starts
 
 When Steps 1–9 work, let Windows start LM Studio's server and the Happy server for you.
 
 1. Stop the server you started by hand in Step 5 (press **Ctrl+C** in its window).
-2. Install the scheduled task:
+2. Install the scheduled task (it asks for admin rights: Windows only lets an admin create a
+   start-up task). `make create-scheduled-task` in the repo folder does the same:
    ```powershell
    cd D:\_Laci\_Current\Projects\Git\AI\ai-happy-robot\speech-to-text\brain
    powershell -ExecutionPolicy Bypass -File install_autostart.ps1
@@ -573,8 +574,14 @@ Get-Content .\logs\stt_server.log
 The log should end with `Listening on http://0.0.0.0:8000 ...`. After that, every conversation
 is written to this log.
 
-The task runs hidden, starts 30 seconds after logon, and Windows restarts it up to 3 times if it
-crashes.
+The task runs hidden, starts 30 seconds after Windows starts (you don't have to log on), and
+Windows restarts it up to 3 times if it crashes. Because it runs before anyone logs on, it opens
+no serial monitor window: use `make serial` when you want one.
+
+**Turn off Fast Startup**, or the task won't run after Shut down + Start: with Fast Startup,
+Windows only resumes from a hibernation file instead of starting (Restart always starts). Control
+Panel → Power Options → *Choose what the power buttons do* → untick **Turn on fast startup**. The
+install script warns you if it's on.
 
 **Restart it** after you change `stt_server.py` or `personality.md`. Stopping the task can leave
 Python running, so the second command frees port 8000:
@@ -611,7 +618,7 @@ below.
 What you need:
 - A domain whose DNS can move to Cloudflare (the free plan is enough). It can stay registered
   at YOUR REGISTRAR or wherever it is now; only its nameservers change.
-- The home PC switched on, not asleep, and logged on (the Happy Brain task from Step 10 starts at logon).
+- The home PC switched on, not asleep (the Happy Brain task from Step 10 starts with Windows).
   Set **Settings → System → Power → Sleep** to **Never** while plugged in.
 
 ### 11.1 Move the domain's DNS to Cloudflare
