@@ -1,4 +1,27 @@
-.PHONY: create-scheduled-task restart check-server upload serial robots create-robot
+.PHONY: list create-scheduled-task restart stop-server start-server check-server upload serial robots create-robot
+
+# Plain "make" runs "make list".
+.DEFAULT_GOAL := list
+
+# List every target with its arguments (the default target).
+list:
+	@echo "Usage: make <target> [arguments]"
+	@echo ""
+	@echo "  make list                          Show this list (default target)"
+	@echo "  make restart                       Restart the Happy Brain server and free port 8000"
+	@echo "  make stop-server                   Stop the Happy server and LM Studio's server, unload its models to free VRAM"
+	@echo "  make start-server                  Start LM Studio's server (port 1234) again"
+	@echo "  make check-server                  Call the server health endpoint on localhost:8000"
+	@echo "  make create-scheduled-task         Create or replace the Happy Brain autostart task (asks for admin via UAC)"
+	@echo "  make upload <robot>                Compile and upload the stt_client sketch to a robot (ESP32-S3)"
+	@echo "                                       options: PORT=$(PORT) BAUD=$(BAUD)  (FQBN and SKETCH are also overridable)"
+	@echo "  make serial                        Open a serial monitor on PORT=$(PORT) in a separate window"
+	@echo "                                       options: PORT=$(PORT) BAUD=$(BAUD)"
+	@echo "  make robots                        List the robots in $(ROBOTS_DIR)"
+	@echo "  make create-robot <name>           Create the folder and files for a new robot"
+	@echo "                                       options: FROM=$(FROM)  (copies secrets.h from another robot)"
+	@echo ""
+	@echo "Robots: $(ROBOTS)"
 
 # Robot firmware upload (override on the command line, e.g. make upload happy PORT=COM7)
 PORT   ?= COM3
@@ -14,6 +37,16 @@ ROBOT      ?= $(firstword $(filter $(ROBOTS),$(MAKECMDGOALS)))
 # Restart the Happy Brain server (scheduled task) and free port 8000
 restart:
 	powershell -NoProfile -Command "Stop-ScheduledTask -TaskName 'Happy Brain'; Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object @{Name='Id';Expression='OwningProcess'} -Unique | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2; Start-ScheduledTask -TaskName 'Happy Brain'"
+
+# Stop the Happy brain server (scheduled task + port 8000), then LM Studio's server (port 1234) and
+# unload its models, freeing the VRAM/RAM they use. The LM Studio app itself stays open;
+# "make restart" or start_happy.ps1 brings the servers back.
+stop-server:
+	powershell -NoProfile -Command "Stop-ScheduledTask -TaskName 'Happy Brain' -ErrorAction SilentlyContinue; Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object @{Name='Id';Expression='OwningProcess'} -Unique | Stop-Process -Force; \$$lms = Join-Path \$$env:USERPROFILE '.lmstudio\bin\lms.exe'; if (Test-Path \$$lms) { & \$$lms unload --all; & \$$lms server stop } else { Write-Host 'lms.exe not found - stop LM Studio''s server yourself (Developer tab)' }"
+
+# Start LM Studio's server again (same command start_happy.ps1 uses; cmd merges lms's stderr output)
+start-server:
+	powershell -NoProfile -Command "\$$lms = Join-Path \$$env:USERPROFILE '.lmstudio\bin\lms.exe'; if (Test-Path \$$lms) { cmd /c ('\"' + \$$lms + '\" server start 2>&1') } else { Write-Host 'lms.exe not found - start LM Studio''s server yourself (Developer tab)' }"
 
 # Create (or replace) the Happy Brain scheduled task: starts the server 30 s after Windows starts
 # (no logon needed; asks for admin via UAC)
