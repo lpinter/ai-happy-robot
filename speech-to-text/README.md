@@ -524,7 +524,8 @@ whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `
   "hide everything") hides all of the above at once: help, heard text, settings list, signal and
   level bars, and the settings-change notice. Skips the AI too
 - What Happy sees: "Happy, what do you see?" (or "what can you see", "what are you looking at",
-  "look at this") makes Happy say "Let me look." and turn its camera on. For 3 seconds
+  "look at this") makes Happy say "Let me look.", tilt its head up 20 degrees (`LOOK_UP`; level
+  again after the photo) and turn its camera on. For 3 seconds
   (`CAMERA_PREVIEW_MS`) the display shows what the camera sees, like a mirror, so you can get into
   the picture; a bar of dashes under it fills up and is full when the 640x480 photo is taken. The
   photo stays on the display for a moment, the camera goes off again and the photo goes to the
@@ -535,7 +536,8 @@ whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `
   the sketch
 - Where Happy is: "Happy, look around and tell me where you are" (or "where are you", "what's
   around you") makes Happy say "Let me look around." The camera is in its head, so it turns its
-  head left, straight ahead and right (`LOOK_AROUND_PAN` degrees) and takes a photo at each spot,
+  head left, straight ahead and right (`LOOK_AROUND_PAN` degrees), tilted up 20 degrees
+  (`LOOK_UP`), and takes a photo at each spot,
   then turns back and sends all three to `/see` together. Gemma says what kind of place it is and
   what's around. The photos are saved as `last_photo_left.jpg`, `last_photo_ahead.jpg` and
   `last_photo_right.jpg`. Without servos it takes one photo straight ahead

@@ -398,10 +398,12 @@ volatile float gazeAngle = 0;          // where the last sound came from
 volatile unsigned long gazeUntil = 0;  // millis() until which the eyes look at gazeAngle
 volatile float facePan = 0;            // where the head rests when it isn't busy (set when Happy answers)
 volatile float headPanNow = 0;         // where the head is turned right now (written by neckTask)
-// "look around": while neckLooking, the head may move even though Happy isn't thinking or speaking,
-// and turns to lookPan instead of facePan; neckArrived = it got there (written by neckTask)
+// Looking with the camera: while neckLooking, the head may move even though Happy isn't thinking or
+// speaking, and goes to lookPan / lookNod (+ = up) instead of facePan / level; neckArrived = it got
+// there (written by neckTask)
 volatile bool  neckLooking = false;
 volatile float lookPan = 0;
+volatile float lookNod = 0;
 volatile bool  neckArrived = false;
 int16_t dirL[DIR_WINDOW], dirR[DIR_WINDOW];   // loud sound collected from both mics
 size_t dirN = 0;
@@ -1098,7 +1100,7 @@ const bool SERVO_HOLD[] = {false, false, false};
 // these, whatever NECK_RANGE or a head move asks for. Servo 2's up end (the max) stops short
 // of where the head hits the frame.
 const float SERVO_MIN[] = {0, 0, 0};
-const float SERVO_MAX[] = {180, 120, 180};
+const float SERVO_MAX[] = {180, 150, 180};
 // All directions are from the viewpoint of the robot
 // Servo 1 - right (0) to left (180) 
 // Servo 2 - down (0) and up (180)
@@ -1107,7 +1109,7 @@ const float SERVO_MAX[] = {180, 120, 180};
 // Neck animation (see neckTask). The head moves only while Happy thinks or speaks; any other
 // time (waiting, listening) it stops where it is and the pulses stop (unless SERVO_HOLD).
 const bool  ANIMATE_NECK = true;     // false = the servos go home at start-up and stay there
-const float NECK_RANGE[] = {30, 20, 15};  // how far (degrees) each servo may move away from home, either way
+const float NECK_RANGE[] = {180, 60, 180};  // how far (degrees) each servo may move away from home, either way
 const float SPEAK_SWAY   = 1.0f;     // gentle sway while speaking: 0 = none, 1 = normal, 2 = twice as much
 const float SPEAK_NOD    = 8.0f;     // how strongly the head nods with the speech (0 = no nodding)
 const float MAX_SPEED    = 60.0f;    // degrees per second, never faster (gentler on the power supply too)
@@ -1115,9 +1117,9 @@ const float MAX_SPEED    = 60.0f;    // degrees per second, never faster (gentle
 // Head moves the AI asks for ("Happy, turn your head left and right", "look up and down", "tilt
 // your head"): the server sends them in X-Happy-Head, e.g. "left,up,tilt left,center", and neckTask
 // plays them on servo 1 (left/right), servo 2 (up/down) and servo 3 (tilt) while Happy speaks.
-const float HEAD_TURN = 25.0f;       // degrees for "left" / "right"           (stays within NECK_RANGE[0])
-const float HEAD_LIFT = 18.0f;       // degrees for "up" / "down"              (stays within NECK_RANGE[1]; "up" also capped by SERVO_MAX[1])
-const float HEAD_TILT = 14.0f;       // degrees for "tilt left" / "tilt right" (stays within NECK_RANGE[2])
+const float HEAD_TURN = 90.0f;       // degrees for "left" / "right"           (stays within NECK_RANGE[0])
+const float HEAD_LIFT = NECK_RANGE[1];  // degrees for "up" / "down": as far as servo 2 may go (also capped by SERVO_MIN[1] / SERVO_MAX[1])
+const float HEAD_TILT = 45.0f;       // degrees for "tilt left" / "tilt right" (stays within NECK_RANGE[2])
 
 // ------------------------------------------------------------------ settings you can change by voice
 // "Happy, speak a bit quieter", "Happy, wait longer before you answer", "Happy, be less sensitive":
@@ -1289,6 +1291,7 @@ const int MAX_HEAD_STEPS = 32;
 HeadStep headSteps[MAX_HEAD_STEPS];  // filled by the main loop, taken by neckTask
 volatile int  headCount = 0;
 volatile bool headNew = false;
+volatile bool headBusy = false;      // head moves are waiting or playing (cleared by neckTask)
 portMUX_TYPE headMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Turns "left,up,tilt left,center" into steps for neckTask. Each move changes only its own
@@ -1301,6 +1304,8 @@ void queueHeadMoves(const String& moves) {
   auto add = [&](float p, float d, float r, uint16_t ms, float k) {
     if (n < MAX_HEAD_STEPS) s[n++] = {p, d, r, ms, k};
   };
+  // time for an up/down move: the way there at MAX_SPEED, plus speeding up, slowing down and a short stay
+  auto nodMs = [&](float to) { return (uint16_t)fmaxf(1300, fabsf(to - nod) / MAX_SPEED * 1000 + 700); };
   for (int start = 0; start < (int)moves.length();) {
     int comma = moves.indexOf(',', start);
     if (comma < 0) comma = moves.length();
@@ -1309,11 +1314,11 @@ void queueHeadMoves(const String& moves) {
     start = comma + 1;
     if      (m == "left")       { pan  =  HEAD_TURN; add(pan, nod, roll, 1300, 0.07f); }
     else if (m == "right")      { pan  = -HEAD_TURN; add(pan, nod, roll, 1300, 0.07f); }
-    else if (m == "up")         { nod  =  HEAD_LIFT; add(pan, nod, roll, 1300, 0.07f); }
-    else if (m == "down")       { nod  = -HEAD_LIFT; add(pan, nod, roll, 1300, 0.07f); }
+    else if (m == "up")         { uint16_t ms = nodMs( HEAD_LIFT); nod =  HEAD_LIFT; add(pan, nod, roll, ms, 0.07f); }
+    else if (m == "down")       { uint16_t ms = nodMs(-HEAD_LIFT); nod = -HEAD_LIFT; add(pan, nod, roll, ms, 0.07f); }
     else if (m == "tilt left")  { roll = -HEAD_TILT; add(pan, nod, roll, 1300, 0.07f); }  // servo 3: 0 = bank left
     else if (m == "tilt right") { roll =  HEAD_TILT; add(pan, nod, roll, 1300, 0.07f); }
-    else if (m == "center")     { pan = nod = roll = 0; add(pan, nod, roll, 1000, 0.07f); }
+    else if (m == "center")     { uint16_t ms = nodMs(0); pan = nod = roll = 0; add(pan, nod, roll, ms, 0.07f); }
     else if (m == "shake") {             // a quick "no-no"
       for (int i = 0; i < 2; i++) { add(pan + 10, nod, roll, 350, 0.15f); add(pan - 10, nod, roll, 350, 0.15f); }
       add(pan, nod, roll, 500, 0.1f);
@@ -1329,7 +1334,14 @@ void queueHeadMoves(const String& moves) {
   memcpy(headSteps, s, n * sizeof(HeadStep));
   headCount = n;
   headNew = true;
+  headBusy = true;
   portEXIT_CRITICAL(&headMux);
+}
+
+// After a short answer: lets the head finish its moves (at most 10 s) before Happy listens again,
+// because neckTask drops them, and stops the head where it is, once the face isn't FACE_SPEAK.
+void finishHeadMoves() {
+  for (unsigned long t0 = millis(); headBusy && millis() - t0 < 10000;) delay(20);
 }
 
 // Sends the pulse for an angle, with fractions of a degree (1 duty step = ~1.2 us = ~0.1 degree),
@@ -1414,18 +1426,19 @@ void neckTask(void*) {
     }
     // the head moves only while Happy thinks or speaks; any other time (waiting, listening, sad)
     // it stays still with the pulses off, so the servo noise never gets into the microphones
-    bool looking = neckLooking;            // "look around": move now, whatever the face
+    bool looking = neckLooking;            // looking with the camera: move now, whatever the face
     bool still = f != FACE_THINK && f != FACE_SPEAK && !looking;
     if (still) cmdN = 0;                   // drop leftover head moves
     if (cmdN && now >= cmdEnd) {
       if (++cmdI < cmdN) cmdEnd = now + cmd[cmdI].ms;
       else cmdN = 0;                       // done
     }
+    headBusy = cmdN > 0 || headNew;
 
     bool speaking = f == FACE_SPEAK;
     // the resting place: home, except servo 1 stays turned toward the last person Happy answered
-    // (looking around: where it should look right now)
-    float rest[3] = {looking ? lookPan : facePan, 0, 0};
+    // (looking with the camera: where it should look right now)
+    float rest[3] = {looking ? lookPan : facePan, looking ? lookNod : 0, 0};
     float restDeg[3];
     for (int i = 0; i < NUM_SERVOS; i++)
       restDeg[i] = constrain(SERVO_HOME[i] + constrain(rest[i], -NECK_RANGE[i], NECK_RANGE[i]), SERVO_MIN[i], SERVO_MAX[i]);
@@ -2159,7 +2172,8 @@ const int  CAMERA_PREVIEW_MS = 3000;  // how long the display shows what the cam
                                       // so you can get into the picture (also lets the exposure settle)
 const bool PREVIEW_MIRROR = true;     // show the preview like a mirror (move left, it moves left);
                                       // the photo itself isn't mirrored
-const bool CAMERA_UPSIDE_DOWN = true; // the camera is mounted upside down in the head: flip the photo top-to-bottom
+const bool CAMERA_UPSIDE_DOWN = false; // photos come out upside down (the camera was turned around in the
+                                       // head)? change this
 
 bool cameraOn() {
   camera_config_t c = {};
@@ -2193,13 +2207,13 @@ bool cameraOn() {
     Serial.printf("Camera init FAILED: 0x%x (%s)\n", err, esp_err_to_name(err));
     return false;
   }
-  if (CAMERA_UPSIDE_DOWN) {
-    // flipped top-to-bottom only: on this robot's camera that gives the right picture (mirroring
-    // left-to-right as well turned it into a mirror image). Toggled from what the sensor starts with,
-    // as some sensors (OV3660) already start flipped.
-    sensor_t* s = esp_camera_sensor_get();
-    s->set_vflip(s, !s->status.vflip);
-  }
+  // This robot's camera gives a mirror image by default, so exactly one direction is always flipped:
+  // top-to-bottom when it's mounted upside down, left-to-right when it isn't (the two differ by half
+  // a turn; flipping both or neither gives a mirror image). Toggled from what the sensor starts with,
+  // as some sensors (OV3660) already start flipped.
+  sensor_t* s = esp_camera_sensor_get();
+  if (CAMERA_UPSIDE_DOWN) s->set_vflip(s, !s->status.vflip);
+  else                    s->set_hmirror(s, !s->status.hmirror);
   return true;
 }
 
@@ -2325,46 +2339,61 @@ bool sendToSee(const uint8_t* body, size_t bodyLen, const String& photos, void (
   if (USE_SERVOS && ANIMATE_NECK && head.length()) queueHeadMoves(head);
   face = FACE_SPEAK;
   playReply(got);
+  finishHeadMoves();
   face = restingFace();
   return true;
 }
 
-// After "Let me look.": takes a photo and sends it to /see: Happy says what it sees.
+// Looking with the camera ("what do you see?" and "look around"): the head tilts up this much for
+// the photos, then goes level again.
+const float LOOK_UP = 20;        // degrees (20 is the most NECK_RANGE[1] and SERVO_MAX[1] allow; 0 = look level)
+
+// Moves the head to pan (+ = Happy's left) and nod (+ = up), in degrees from home, and waits until
+// it's there (at most 4 s). The head moves even though Happy isn't thinking or speaking, until
+// neckLooking is false again.
+void turnHeadTo(float pan, float nod) {
+  lookPan = pan;
+  lookNod = nod;
+  neckLooking = true;
+  delay(100);                    // a few neckTask frames, so neckArrived is about the new goal
+  for (unsigned long t0 = millis(); !neckArrived && millis() - t0 < 4000;) delay(20);
+}
+
+// After "Let me look.": tilts the head up a bit (LOOK_UP), takes a photo and sends it to /see:
+// Happy says what it sees.
 // Returns true if it answered.
 camera_fb_t* seeFb = nullptr;    // the photo being sent (given back once it's uploaded)
 bool lookAndTell() {
   if (!USE_CAMERA) return cameraProblem(false);
-  face = FACE_LISTEN;            // eyes wide while looking; the servos rest, so the photo isn't blurred
-                                 // (takePhoto then shows the camera's picture instead)
+  bool canTurn = USE_SERVOS && ANIMATE_NECK;
+  face = FACE_LISTEN;            // eyes wide while looking (takePhoto then shows the camera's picture instead)
   previewAround = false;
+  if (canTurn) turnHeadTo(facePan, LOOK_UP);   // there before the photo, so it isn't blurred
   Serial.println("Camera: on, taking a photo...");
   seeFb = takePhoto();
-  if (!seeFb) return cameraProblem(true);
+  if (!seeFb) {
+    if (canTurn) turnHeadTo(facePan, 0);
+    neckLooking = false;
+    return cameraProblem(true);
+  }
+  lookNod = 0;                   // photo taken: level again, while the PC thinks
   Serial.printf("Camera: %ux%u photo, %u bytes, sending...\n", seeFb->width, seeFb->height, seeFb->len);
   return sendToSee(seeFb->buf, seeFb->len, "", [] {
     esp_camera_fb_return(seeFb);
     seeFb = nullptr;
     esp_camera_deinit();         // camera off until the next "what do you see?"
     Serial.println("Camera: off");
+    neckLooking = false;         // back to moving only while thinking or speaking
   });
 }
 
 // "Happy, look around": the head turns left, straight ahead and right with the camera on, one
-// photo at each. The camera is in the head, so each photo shows that direction.
+// photo at each, tilted up by LOOK_UP. The camera is in the head, so each photo shows that direction.
 const float  LOOK_AROUND_PAN = 30;          // degrees to each side (at most NECK_RANGE[0])
 const int    LOOK_AROUND_PREVIEW_MS = 1200; // before the 2nd and 3rd photo: the head has stopped and
                                             // the exposure settles (the 1st waits CAMERA_PREVIEW_MS)
 const size_t LOOK_AROUND_MAX = 600 * 1024;  // room for the three JPEGs (PSRAM; ~30-80 KB each)
 uint8_t* aroundBuf = nullptr;
-
-// Looking around: turns the head to pan (degrees, + = Happy's left) and waits until it's there
-// (at most 4 s). The head moves even though Happy isn't thinking or speaking (neckLooking).
-void turnHeadTo(float pan) {
-  lookPan = pan;
-  neckLooking = true;
-  delay(100);                    // a few neckTask frames, so neckArrived is about the new goal
-  for (unsigned long t0 = millis(); !neckArrived && millis() - t0 < 4000;) delay(20);
-}
 
 // After "Let me look around.": takes the photos, turns back and sends them all to /see: Happy says
 // where it is. Without servos it takes one photo straight ahead. Returns true if it answered.
@@ -2391,7 +2420,7 @@ bool lookAround() {
   String photos;                 // "left=31234,ahead=29876,right=33012"
   for (int i = 0; i < count; i++) {
     const Spot& s = canTurn ? spots[i] : spots[1];
-    if (canTurn) turnHeadTo(s.pan);
+    if (canTurn) turnHeadTo(s.pan, LOOK_UP);
     camera_fb_t* fb = snapPhoto(i == 0 ? CAMERA_PREVIEW_MS : LOOK_AROUND_PREVIEW_MS);
     if (!fb) break;
     if (used + fb->len <= LOOK_AROUND_MAX) {
@@ -2405,10 +2434,11 @@ bool lookAround() {
     }
     esp_camera_fb_return(fb);
   }
-  if (canTurn) lookPan = facePan;   // turn back to where it was looking, while the PC thinks
+  lookPan = facePan;             // turn back to where it was looking, and level, while the PC thinks
+  lookNod = 0;
   if (!used) {
     esp_camera_deinit();
-    if (canTurn) turnHeadTo(facePan);
+    if (canTurn) turnHeadTo(facePan, 0);
     neckLooking = false;
     previewAround = false;
     return cameraProblem(true);
@@ -2554,6 +2584,7 @@ bool talkToHappyLocked(size_t samples, bool needName) {
   if (USE_SERVOS && ANIMATE_NECK && head.length()) queueHeadMoves(head);   // turn while speaking
   face = FACE_SPEAK;
   playReply(got);
+  finishHeadMoves();
   settingsShown = showSettings;  // any other answer brings the face back
   face = restingFace();
   if (look) lookAndTell();
