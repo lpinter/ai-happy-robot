@@ -128,11 +128,15 @@ const unsigned long ROUTER_WAIT_MS = 15000;   // how long to try each network be
                                               // the end Happy's own network)
 
 // Roaming (mesh Wi-Fi such as Deco): the ESP32 stays on the access point it joined, even when
-// Happy is carried next to another one. When the signal stays weak, look for a stronger one.
-const unsigned long ROAM_CHECK_MS  = 30000;   // how often to look at the signal
-const unsigned long ROAM_BACKOFF_MS = 120000; // after a scan that found nothing better, wait this long
+// Happy is carried next to another one. So Happy looks for the strongest access point with the
+// same network name every ROAM_SCAN_MS, and right away when the signal turns weak, and moves to it.
+const unsigned long ROAM_POLL_MS   = 1000;    // how often to read the signal strength
+const unsigned long ROAM_SCAN_MS   = 30000;   // look for a stronger access point this often, whatever the signal
+const int ROAM_WEAK_READINGS       = 3;       // this many weak readings in a row (~3 s) start a scan now...
+const unsigned long ROAM_WEAK_RETRY_MS = 10000; // ...but at most this often, when no stronger one is around
 const int ROAM_WEAK_DBM   = -70;              // below this the signal counts as weak
 const int ROAM_BETTER_DB  = 8;                // only switch to an access point at least this much stronger
+                                              // (so Happy doesn't hop between two about equal ones)
 
 // INMP441 wiring (from the README / mic_test)
 const int PIN_SCK = 42;
@@ -1742,10 +1746,10 @@ SemaphoreHandle_t wifiLock = nullptr;
 
 // Scans for the same network name and moves to a clearly stronger access point, if there is one.
 // Returns true if Happy switched.
-bool roamToStrongerAp() {
+bool roamToStrongerAp(bool weak) {
   int current = WiFi.RSSI();
   String currentBssid = WiFi.BSSIDstr();
-  Serial.printf("Wi-Fi: weak signal (%d dBm), looking for a closer access point...\n", current);
+  if (weak) Serial.printf("Wi-Fi: weak signal (%d dBm), looking for a closer access point...\n", current);
   int found = WiFi.scanNetworks(false, false, false, 120);   // ~120 ms per channel, stays connected
   int best = -1;
   for (int i = 0; i < found; i++) {
@@ -1753,15 +1757,15 @@ bool roamToStrongerAp() {
     if (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best)) best = i;
   }
   if (best < 0 || WiFi.RSSI(best) < current + ROAM_BETTER_DB) {
-    Serial.println("Wi-Fi: no stronger access point, staying.");
+    if (weak) Serial.println("Wi-Fi: no stronger access point, staying.");
     WiFi.scanDelete();
     return false;
   }
   uint8_t bssid[6];
   memcpy(bssid, WiFi.BSSID(best), 6);
   int channel = WiFi.channel(best);
-  Serial.printf("Wi-Fi: switching to %s (channel %d, %d dBm)\n",
-                WiFi.BSSIDstr(best).c_str(), channel, WiFi.RSSI(best));
+  Serial.printf("Wi-Fi: switching from %s (%d dBm) to %s (channel %d, %d dBm)\n", currentBssid.c_str(),
+                current, WiFi.BSSIDstr(best).c_str(), channel, WiFi.RSSI(best));
   WiFi.scanDelete();
   WiFi.begin(wifiSsid, wifiPass, channel, bssid);
   unsigned long t0 = millis();
@@ -1778,21 +1782,24 @@ bool roamToStrongerAp() {
   return true;
 }
 
-// Runs in the background: watches the signal, roams when it stays weak.
+// Runs in the background: every ROAM_SCAN_MS, and as soon as the signal turns weak, looks for the
+// strongest access point of the same network and moves to it.
 void wifiTask(void*) {
-  unsigned long nextScanAt = 0;
+  unsigned long lastScanAt = millis();
   int weakCount = 0;
   while (true) {
-    vTaskDelay(pdMS_TO_TICKS(ROAM_CHECK_MS / 3));
-    if (apMode || WiFi.status() != WL_CONNECTED) { weakCount = 0; continue; }
-    // three weak readings in a row (~ROAM_CHECK_MS), so one dip doesn't start a scan
+    vTaskDelay(pdMS_TO_TICKS(ROAM_POLL_MS));
+    if (apMode || WiFi.status() != WL_CONNECTED) { weakCount = 0; lastScanAt = millis(); continue; }
+    // a few weak readings in a row, so one dip doesn't start a scan
     weakCount = WiFi.RSSI() < ROAM_WEAK_DBM ? weakCount + 1 : 0;
-    if (weakCount < 3 || (long)(millis() - nextScanAt) < 0) continue;
-    if (xSemaphoreTake(wifiLock, 0) != pdTRUE) continue;   // busy talking: try again later
-    bool switched = roamToStrongerAp();
+    unsigned long since = millis() - lastScanAt;
+    bool weak = weakCount >= ROAM_WEAK_READINGS && since >= ROAM_WEAK_RETRY_MS;
+    if (!weak && since < ROAM_SCAN_MS) continue;
+    if (xSemaphoreTake(wifiLock, 0) != pdTRUE) continue;   // busy talking to the PC: try again in a second
+    roamToStrongerAp(weak);
     xSemaphoreGive(wifiLock);
     weakCount = 0;
-    nextScanAt = millis() + (switched ? ROAM_CHECK_MS : ROAM_BACKOFF_MS);
+    lastScanAt = millis();
   }
 }
 
