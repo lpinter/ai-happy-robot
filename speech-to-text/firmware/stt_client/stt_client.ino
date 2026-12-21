@@ -2434,8 +2434,11 @@ const int  CAMERA_PREVIEW_MS = 3000;  // how long the display shows what the cam
                                       // so you can get into the picture (also lets the exposure settle)
 const bool PREVIEW_MIRROR = true;     // show the preview like a mirror (move left, it moves left);
                                       // the photo itself isn't mirrored
-const bool CAMERA_UPSIDE_DOWN = false; // photos come out upside down (the camera was turned around in the
-                                       // head)? change this
+// Photos come out upside down (the camera is turned around in this robot's head)? Change
+// CAMERA_UPSIDE_DOWN in that robot's secrets.h. This is the default for robots that don't set it.
+#ifndef CAMERA_UPSIDE_DOWN
+#define CAMERA_UPSIDE_DOWN false
+#endif
 
 bool cameraOn() {
   camera_config_t c = {};

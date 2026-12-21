@@ -35,7 +35,7 @@ if (-not (Test-Path $source)) {
     $source = "speech-to-text/firmware/stt_client/secrets.example.h"
 }
 $lines = Get-Content $source -Encoding UTF8 |
-    Where-Object { $_ -notmatch '^\s*(//\s*)?#define\s+(ROBOT_NAME|AP_SSID)\b' -and
+    Where-Object { $_ -notmatch '^\s*(//\s*)?#define\s+(ROBOT_NAME|AP_SSID|CAMERA_UPSIDE_DOWN)\b' -and
                    $_ -notmatch "^// This robot \(the same as its folder name\)" }
 $secrets = ($lines -join "`n").TrimEnd() + @"
 
@@ -43,6 +43,7 @@ $secrets = ($lines -join "`n").TrimEnd() + @"
 // This robot (the same as its folder name), and its own network when there is no router.
 #define ROBOT_NAME "$Name"
 #define AP_SSID    "$title-Robot"
+#define CAMERA_UPSIDE_DOWN false   // true: the camera is mounted upside down in the head
 "@ + "`n"
 
 $personality = @"

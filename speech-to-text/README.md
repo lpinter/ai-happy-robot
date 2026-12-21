@@ -800,6 +800,9 @@ Each robot's `secrets.h` is in its folder; Furby's has these two lines more than
 #define ROBOT_NAME "furby"           // the same as its folder name
 #define AP_SSID    "Furby-Robot"     // its own network name, if there's no router
 ```
+If a robot's photos come out upside down, its camera is mounted the other way round: change
+`CAMERA_UPSIDE_DOWN` (`true` or `false`) in that robot's `secrets.h` and upload again.
+
 Plug the robot in and upload with its folder name:
 ```powershell
 make upload happy

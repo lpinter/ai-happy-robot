@@ -18,6 +18,9 @@
 // personality, wake word (its name) and memory from robots/<name>/. Leave it out for "happy".
 // #define ROBOT_NAME "furby"
 
+// Optional: true if the camera is mounted upside down in this robot's head (default false).
+// #define CAMERA_UPSIDE_DOWN true
+
 // The same secret as in brain/happy_key.txt on the PC. stt_server.py refuses requests that come
 // through the internet (Cloudflare Tunnel) without it.
 // #define HAPPY_KEY      "a-long-random-secret"
