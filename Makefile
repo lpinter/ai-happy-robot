@@ -15,8 +15,8 @@ list:
 	@echo "  make check-documents [robot]       Show the documents the robots can answer from"
 	@echo "                                       options: Q=\"question\"  (shows the passages it finds)"
 	@echo "  make create-scheduled-task         Create or replace the Happy Brain autostart task (asks for admin via UAC)"
-	@echo "  make upload <robot>                Compile and upload the stt_client sketch to a robot (ESP32-S3)"
-	@echo "                                       options: PORT=$(PORT) BAUD=$(BAUD)  (FQBN and SKETCH are also overridable)"
+	@echo "  make upload <robot>                Compile and upload a robot's firmware (ESP32-S3)"
+	@echo "                                       options: PORT=$(PORT) BAUD=$(BAUD)  (FQBN is also overridable)"
 	@echo "  make serial                        Open a serial monitor on PORT=$(PORT) in a separate window"
 	@echo "                                       options: PORT=$(PORT) BAUD=$(BAUD)"
 	@echo "  make robots                        List the robots in $(ROBOTS_DIR)"
@@ -28,7 +28,9 @@ list:
 # Robot firmware upload (override on the command line, e.g. make upload happy PORT=COM7)
 PORT   ?= COM3
 FQBN   ?= esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB
-SKETCH := speech-to-text/firmware/stt_client
+# A sketch per kind of robot (happy/, furby/) and libraries/RobotCore with what they share.
+# "firmware" in a robot's robot.json picks the sketch (default: happy).
+FIRMWARE_DIR := speech-to-text/firmware
 
 # One folder per robot: speech-to-text/robots/<name>/ holds its secrets.h, personality.md, memory.md.
 # "make upload happy" builds the sketch with robots/happy/secrets.h. ROBOT=happy works too.
@@ -67,13 +69,13 @@ check-documents:
 
 BAUD   ?= 115200
 
-# Compile and upload the stt_client sketch to a robot (ESP32-S3): make upload happy / make upload furby
+# Compile and upload a robot's firmware (ESP32-S3): make upload happy / make upload furby
 # A serial monitor holding the port is stopped first; a monitor opens after the upload if the port is detected.
 upload:
 ifeq ($(ROBOT),)
 	$(error Which robot? make upload <name>, one of: $(ROBOTS))
 endif
-	powershell -NoProfile -ExecutionPolicy Bypass -File tools/upload.ps1 -Port $(PORT) -Fqbn "$(FQBN)" -Sketch $(SKETCH) -Baud $(BAUD) -RobotDir "$(ROBOTS_DIR)/$(ROBOT)"
+	powershell -NoProfile -ExecutionPolicy Bypass -File tools/upload.ps1 -Port $(PORT) -Fqbn "$(FQBN)" -FirmwareDir $(FIRMWARE_DIR) -Baud $(BAUD) -RobotDir "$(ROBOTS_DIR)/$(ROBOT)"
 
 # The robot names after "upload" are only arguments: nothing to build for them.
 $(ROBOTS):

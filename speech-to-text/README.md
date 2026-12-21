@@ -31,14 +31,16 @@ Run all commands in **PowerShell** (Start menu → "PowerShell"), not in the old
 | `brain/requirements.txt` | Python packages for the server |
 | `brain/start_happy.ps1` | Starts LM Studio's server, then `stt_server.py`, and logs to `brain/logs/stt_server.log` |
 | `brain/install_autostart.ps1` | Makes Windows run `start_happy.ps1` 30 s after every start-up |
-| `firmware/stt_client/stt_client.ino` | ESP32 sketch: listens, sends audio, plays the answer, shows Happy's face on the OLED |
+| `firmware/libraries/RobotCore/` | What all robots share: listening, speaking, Wi-Fi, camera, voice settings |
+| `firmware/happy/` | Happy's sketch: its pins, face on the OLED, and servos |
+| `firmware/furby/` | Furby's sketch: its pins, cam motor, and touch switches (Step 12) |
 | `robots/happy/personality.md` | Happy's character. Gemma reads it before every answer |
 | `robots/happy/memory.md` | What Happy has learned from you. Gemma reads it before every answer, and Happy adds to it |
 | `robots/happy/documents/` | Optional: your PDF, text and Markdown files that Happy can answer from (Step 9) |
-| `robots/happy/secrets.h` | Happy's Wi-Fi and PC address for the firmware (from `firmware/stt_client/secrets.example.h`) |
+| `robots/happy/secrets.h` | Happy's Wi-Fi and PC address for the firmware (from `firmware/secrets.example.h`) |
 | `robots/happy/robot.json` | Optional: Happy's wake words and voice |
 | `robots/furby/...` | The same for a second robot named Furby (Step 12) |
-| `brain/happy_key.txt` | The secret for using the robots away from home (Step 11) |
+| `brain/robot_key.txt` | The secret for using the robots away from home (Step 11) |
 
 ## What you need first
 
@@ -248,7 +250,7 @@ can't reach the PC either.
 
 ## Step 8: Program the robot
 
-1. Copy `firmware/stt_client/secrets.example.h` to `robots/happy/secrets.h` (the robot's own
+1. Copy `firmware/secrets.example.h` to `robots/happy/secrets.h` (the robot's own
    folder, see Step 12) and fill in your Wi-Fi networks. Each line is a place name (only a note for you, the robot
    doesn't use it), the network name, its password, and the address of the PC on that network
    (your PC's IPv4, path `/talk`):
@@ -268,8 +270,9 @@ can't reach the PC either.
    ```
    (`make upload happy PORT=COM5` if the board isn't on `COM3`). It builds with the settings
    below and opens a serial monitor after the upload.
-3. Or use the Arduino IDE: copy `robots/happy/secrets.h` next to `stt_client.ino`, open
-   `firmware/stt_client/stt_client.ino`, and choose these settings in the **Tools** menu:
+3. Or use the Arduino IDE: copy the folder `firmware/libraries/RobotCore` to
+   `Documents\Arduino\libraries` (again after every change in it), copy `robots/happy/secrets.h` next
+   to `happy.ino`, open `firmware/happy/happy.ino`, and choose these settings in the **Tools** menu:
    - Board: **ESP32S3 Dev Module**
    - Flash Size: **16MB**
    - PSRAM: **OPI PSRAM**. This one is required: recordings and answers are kept in PSRAM.
@@ -339,7 +342,7 @@ Happy keeps listening while it thinks and speaks:
   goes on. Set `SHOW_BARGE = true` to see the levels while Happy speaks, or `BARGE_IN = false` to
   turn interrupting off.
 - **Head pat:** with the copper touch pad connected (GPIO 3, see `touch_test`) and
-  `USE_TOUCH = true`, a pat on the head stops Happy at once and it listens (`Head pat - listening.`).
+  `USE_TOUCH = true`, a pat on the head stops Happy at once and it listens (`Touched - listening.`).
 
 Holding the **BOOT** button still works as push-to-talk (hold, talk, let go), and then the name
 isn't needed.
@@ -389,13 +392,13 @@ the face, until an answer comes through again. The Serial Monitor prints the sam
 | `No internet, or server name unknown` | Away from home: the hotspot has no internet, or the address in `WIFI_LIST` has a typo |
 | `Can't connect to the server (https)` | The server's name is known but the HTTPS connection failed |
 | `Tunnel can't reach the PC: is it on?` | Cloudflare works, but the PC (or cloudflared, or `stt_server.py`) is off |
-| `Server refused: wrong HAPPY_KEY` | `HAPPY_KEY` doesn't match `brain/happy_key.txt` (or the Cloudflare Access token is wrong) |
+| `Server refused: wrong ROBOT_KEY` | `ROBOT_KEY` doesn't match `brain/robot_key.txt` (or the Cloudflare Access token is wrong) |
 | `No answer in 60 s: PC busy or too slow` | The PC is still loading the models, or too slow |
 | `Connection lost: Wi-Fi signal weak?` | The connection broke while sending or receiving |
 | `Wrong server path: url must end in /talk` | Fix the address in `WIFI_LIST` |
 
 The face runs in its own task, so it doesn't slow down listening or speaking. Without a display,
-set `SHOW_FACE = false` at the top of the face section.
+set `SHOW_FACE = false` in `HappyConfig.h`.
 
 ### Looking toward a sound
 
@@ -728,20 +731,20 @@ Anyone who finds `robots.example.org` could use your PC's GPU and read your robo
 `stt_server.py` refuses every request that comes through the tunnel unless it carries a secret
 key (only `/health` stays open). Requests from your home network don't need it.
 
-Make a random key and save it next to `stt_server.py` (`happy_key.txt` is gitignored):
+Make a random key and save it next to `stt_server.py` (`robot_key.txt` is gitignored):
 ```powershell
 cd D:\_Laci\_Current\Projects\Git\AI\ai-happy-robot\speech-to-text\brain
 $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
--join ($b | ForEach-Object { $_.ToString("x2") }) | Set-Content happy_key.txt -NoNewline -Encoding ascii
-Get-Content happy_key.txt
+-join ($b | ForEach-Object { $_.ToString("x2") }) | Set-Content robot_key.txt -NoNewline -Encoding ascii
+Get-Content robot_key.txt
 ```
-Restart the server (Step 10). The log now says `Internet requests: need the key in ...happy_key.txt`.
+Restart the server (Step 10). The log now says `Internet requests: need the key in ...robot_key.txt`.
 
 **Test** (from the PC is fine, the request still goes through Cloudflare):
 ```powershell
-$key = Get-Content happy_key.txt
+$key = Get-Content robot_key.txt
 '{"text":"Hi Happy"}' | curl.exe -X POST https://robots.example.org/chat -H "Content-Type: application/json" --data-binary "@-"
-'{"text":"Hi Happy"}' | curl.exe -X POST https://robots.example.org/chat -H "Content-Type: application/json" -H "X-Happy-Key: $key" --data-binary "@-"
+'{"text":"Hi Happy"}' | curl.exe -X POST https://robots.example.org/chat -H "Content-Type: application/json" -H "X-Robot-Key: $key" --data-binary "@-"
 ```
 The first one returns `{"error": "forbidden"}` (and the log shows `refused POST /chat`), and the
 second one returns Happy's answer.
@@ -749,13 +752,13 @@ second one returns Happy's answer.
 ### 11.4 Tell the robot
 
 In the robot's `secrets.h` (`robots/happy/secrets.h`, see `secrets.example.h`), add the hotspot
-to `WIFI_LIST` with the tunnel's address, and add the key from `happy_key.txt`:
+to `WIFI_LIST` with the tunnel's address, and add the key from `robot_key.txt`:
 ```cpp
 #define WIFI_LIST { \
   {"Home",  "home-wifi",          "home-password",    "http://192.168.1.50:8000/talk"}, \
   {"Phone", "your-phone-hotspot", "hotspot-password", "https://robots.example.org/talk"}, \
 }
-#define HAPPY_KEY "the-key-from-happy_key.txt"
+#define ROBOT_KEY "the-key-from-robot_key.txt"
 ```
 Upload again with `make upload happy` (it uses the partition scheme from Step 8: the HTTPS code
 needs the room).
@@ -850,7 +853,7 @@ gets its own build folder (`build\happy`, `build\furby`). The upload stops if `R
 At start-up the Serial Monitor shows `Robot: furby`, and the robot is called `furby` in the
 router's client list.
 
-In the Arduino IDE, copy the robot's `secrets.h` next to `stt_client.ino` before you upload, and
+In the Arduino IDE, copy the robot's `secrets.h` next to its sketch (`happy.ino` or `furby.ino`) before you upload, and
 delete it afterwards (`make upload` refuses to run while it's there, so it can't be used by mistake).
 
 **A new robot:** in the repository folder, run
@@ -862,7 +865,7 @@ The name uses lowercase a-z, 0-9, `-` and `_`. It creates `robots/sparky/` with:
 | File | What's in it |
 |------|--------------|
 | `personality.md` | A starter character ("You are Sparky, ..."): edit it |
-| `robot.json` | Server settings: wake word `sparky`, voice `af_heart`, speed `1.0` (see 12.3) |
+| `robot.json` | Its firmware (the same as Happy's), and server settings: wake word `sparky`, voice `af_heart`, speed `1.0` (see 12.3) |
 | `secrets.h` | A copy of Happy's (Wi-Fi, PC address, hotspot, key) with `ROBOT_NAME "sparky"` and `AP_SSID "Sparky-Robot"`. `make create-robot sparky FROM=furby` copies Furby's instead |
 
 `memory.md` appears when the robot first learns something. It stops if the folder already exists.
@@ -879,6 +882,7 @@ Edit `robots/furby/personality.md` (a starter file is included), then restart th
 To change more than the personality, create `robot.json` in the robot's folder. Every key is optional:
 ```json
 {
+  "firmware": "furby",
   "wake_words": ["furby", "furbie", "furry"],
   "voice": "am_puck",
   "speed": 1.1
@@ -886,6 +890,7 @@ To change more than the personality, create `robot.json` in the robot's folder. 
 ```
 | Key | What it does |
 |-----|--------------|
+| `firmware` | Which hardware it has, so which sketch `make upload` uses: `happy` (default) or `furby`, see 12.4 |
 | `wake_words` | The names it answers to (default: its folder name). Add the ways Whisper mishears its name: check the `you    :` lines in the log. `[]` = answer everything |
 | `voice`, `speed` | Its Kokoro voice and speaking speed (default: `--voice`, `--speed`; voices: see the [text-to-speech guide](../text-to-speech/README.md)) |
 | `title` | How the AI calls it, if not its name with a capital letter |
@@ -900,6 +905,56 @@ Robot 'furby': personality ...\robots\furby\personality.md, wake words furbie, f
 '{"robot":"furby","text":"Hi Furby, who are you?"}' | curl.exe -X POST http://localhost:8000/chat -H "Content-Type: application/json" --data-binary "@-"
 curl.exe "http://localhost:8000/memory?robot=furby"
 ```
+
+### 12.4 The firmware: one library, a sketch per kind of robot
+
+```
+speech-to-text/firmware/
+  libraries/RobotCore/src/
+    RobotTuning.h    how all robots listen, interrupt and roam
+    RobotConfig.h    what can differ per robot
+    RobotBody.h      what a robot's own hardware can do
+    *.cpp            listening, speaking, Wi-Fi, camera, settings, the talk with the PC
+  happy/
+    HappyConfig.h    Happy's pins and hardware settings
+    HappyDisplay.cpp the face, lists and bars; HappyHead.cpp: the three servos
+  furby/
+    FurbyConfig.h    Furby's pins and hardware settings
+    FurbyMotor.cpp   the cam motor; FurbySensors.cpp: switches, tilt, light, eye LEDs
+```
+
+A change in `RobotCore` reaches every robot at its next upload. A setting named elsewhere in this guide
+is in the robot's own `...Config.h` if it's about its hardware (`VOLUME`, `MIN_LEVEL`,
+`BARGE_MARGIN`, `MIC_DISTANCE_M`, `LOOK_AT_SOUND`, `USE_CAMERA`, `USE_TOUCH`, `USE_SERVOS`, pins), else in
+`RobotTuning.h`.
+
+**Furby** (a 1998 Furby's body) can listen and talk right away, with the mic and amp wired as in
+Happy. Its motor, switches and eyes are off until they're wired and measured: `USE_MOTOR`,
+`USE_SENSORS` and `USE_EYES` in `FurbyConfig.h`, which also explains the wiring. With the motor on,
+type these in the Serial Monitor to find the poses, then fill in the `POSE_...` numbers:
+
+| Command | What it does |
+|---------|--------------|
+| `h` | Finds the home position and counts the steps of one turn (about 416) |
+| `g120` | Goes to step 120 |
+| `f` / `b` | A small nudge forward / back |
+| `p` | Shows where it is, and the two sensors |
+
+Furby has no neck and no display. Every robot tells the server what its body can do (`X-Robot-Body`,
+from what's switched on in its `...Config.h`), and Gemma is told the same, so it doesn't promise what
+the robot can't do:
+
+| The robot has no... | What happens |
+|---------------------|--------------|
+| neck | With the motor on, Furby dances when asked to move; without it, it says it can't move |
+| camera | "What do you see?" is answered by Gemma, which knows it can't see. With a camera but no neck, "look around" takes one photo |
+| display | "Show settings" is answered in words, "show help" is spoken; for the signal, level and heard text it says it has no screen |
+
+The server log shows it when it changes (`[furby] body: dance`), and so does
+`curl.exe "http://localhost:8000/settings?robot=furby"`.
+
+A Furby that is really built like Happy (display and servos) needs `"firmware": "happy"` in its
+`robot.json`.
 
 ---
 
@@ -920,7 +975,7 @@ curl.exe "http://localhost:8000/memory?robot=furby"
 | On Happy-Robot: `HTTP error -1` | The firewall rule from Step 7 is missing, or the server isn't running |
 | `No PSRAM!` | Tools → PSRAM → **OPI PSRAM**, then upload again |
 | `Sketch too big` when compiling | Tools → Partition Scheme → **16M Flash (3MB APP/9.9MB FATFS)** (Step 8) |
-| Away from home: `HTTP error 403` | `HAPPY_KEY` in `secrets.h` doesn't match `brain/happy_key.txt`, or the key file is missing (the server log says which). With Cloudflare Access: check the service token |
+| Away from home: `HTTP error 403` | `ROBOT_KEY` in `secrets.h` doesn't match `brain/robot_key.txt`, or the key file is missing (the server log says which). With Cloudflare Access: check the service token |
 | Away from home: `HTTP error 502` or `530` | Cloudflare can't reach the PC: it's off or asleep, the cloudflared service isn't running, or `stt_server.py` isn't |
 | Away from home: `HTTP error -1` | No internet on the hotspot, a typo in the hotspot's address in `WIFI_LIST`, or the domain's DNS isn't active on Cloudflare yet |
 | Furby answers like Happy, or knows what you told Happy | It was uploaded with Happy's settings: `make upload furby`. Check `Robot: furby` at start-up and `[furby ...]` in the server log |

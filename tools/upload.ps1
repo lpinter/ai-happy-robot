@@ -1,14 +1,18 @@
 # Compile and upload a sketch. If a serial monitor is holding the port, stop it
 # first. After the upload, open a serial monitor window whenever the port is present.
-#   powershell -File tools/upload.ps1 -Port COM5 -Fqbn <fqbn> -Sketch <dir> [-Baud 115200] [-RobotDir <dir>]
+#   powershell -File tools/upload.ps1 -Port COM5 -Fqbn <fqbn> -Sketch <dir> [-Baud 115200]
+#   powershell -File tools/upload.ps1 -Port COM5 -Fqbn <fqbn> -RobotDir <dir> -FirmwareDir <dir> [-Sketch <dir>]
 # -RobotDir: a robot's folder (speech-to-text/robots/<name>). Its secrets.h is used for the build,
 # through the include path, so nothing is copied or renamed; each robot gets its own build cache.
+# -FirmwareDir: the folder with a sketch per kind of robot, and libraries/ with what they share. Which
+# sketch: "firmware" in the robot's robot.json (its hardware: "happy" or "furby"); without it, "happy".
 param(
     [Parameter(Mandatory)][string]$Port,
     [Parameter(Mandatory)][string]$Fqbn,
-    [Parameter(Mandatory)][string]$Sketch,
+    [string]$Sketch = "",
     [int]$Baud = 115200,
-    [string]$RobotDir = ""
+    [string]$RobotDir = "",
+    [string]$FirmwareDir = ""
 )
 
 . (Join-Path $PSScriptRoot 'find-arduino-cli.ps1')
@@ -21,9 +25,23 @@ if (-not $cli) {
 $buildArgs = @()
 if ($RobotDir) {
     $robot = Split-Path $RobotDir -Leaf
+    if (-not $Sketch) {
+        $firmware = "happy"
+        $json = Join-Path $RobotDir "robot.json"
+        if (Test-Path $json) {
+            try { $cfg = Get-Content $json -Raw -Encoding UTF8 | ConvertFrom-Json }
+            catch { Write-Host "Can't read $json - $($_.Exception.Message)"; exit 1 }
+            if ($cfg.firmware) { $firmware = $cfg.firmware }
+        }
+        $Sketch = Join-Path $FirmwareDir $firmware
+        if (-not (Test-Path (Join-Path $Sketch "$firmware.ino"))) {
+            Write-Host "$json asks for the firmware '$firmware', but there is no $Sketch/$firmware.ino"
+            exit 1
+        }
+    }
     $secrets = Join-Path $RobotDir "secrets.h"
     if (-not (Test-Path $secrets)) {
-        Write-Host "No $secrets - copy $Sketch/secrets.example.h there and fill it in."
+        Write-Host "No $secrets - copy speech-to-text/firmware/secrets.example.h there and fill it in."
         exit 1
     }
     if (Test-Path (Join-Path $Sketch "secrets.h")) {
@@ -45,8 +63,10 @@ if ($RobotDir) {
     }
     $buildPath = Join-Path (Get-Location) "build/$robot"
     $buildArgs = @('--build-property', "compiler.cpp.extra_flags=-I$inc", '--build-path', $buildPath)
-    Write-Host "Robot: $robot (secrets from $secrets)"
+    if ($FirmwareDir) { $buildArgs += @('--libraries', (Join-Path $FirmwareDir "libraries")) }
+    Write-Host "Robot: $robot (sketch $Sketch, secrets from $secrets)"
 }
+if (-not $Sketch) { Write-Host "Which sketch? Give -Sketch, or -RobotDir and -FirmwareDir."; exit 1 }
 
 # Serial monitors: the Arduino IDE's (serial-monitor.exe, run by its arduino-cli daemon)
 # and any standalone "arduino-cli monitor" window.

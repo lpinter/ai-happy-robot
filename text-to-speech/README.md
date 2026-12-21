@@ -15,7 +15,7 @@ locally on your PC.
 ```
 
 **The code lives in the [`speech-to-text`](../speech-to-text) folder.** One server
-(`stt_server.py`) and one ESP32 sketch (`stt_client.ino`) do the hearing, the thinking and the
+(`stt_server.py`) and one ESP32 sketch (`happy.ino`) do the hearing, the thinking and the
 talking. This guide covers only the talking part.
 
 Each step ends with a **Test**. Don't move on until it passes.
@@ -115,8 +115,8 @@ curl.exe -X POST -H "Content-Type: audio/wav" --data-binary "@test.wav" -D - -o 
 Expected, among the headers it prints:
 ```
 Content-Type: audio/L16; rate=16000; channels=1
-X-Happy-Text: Hello Happy, how are you today?
-X-Happy-Reply: I am doing great ...
+X-Robot-Text: Hello Happy, how are you today?
+X-Robot-Reply: I am doing great ...
 ```
 `reply.pcm` should be well over 0 bytes: one second of speech is 32,000 bytes. A normal player
 can't open this file; that's expected, and Step 3 is the test for how it sounds.
@@ -140,7 +140,7 @@ and the speaker on the screw terminal.
 
 ## Step 8: Hear Happy on the robot
 
-1. Upload `speech-to-text/firmware/stt_client/stt_client.ino`, following the speech-to-text
+1. Upload `speech-to-text/firmware/happy/happy.ino` (`make upload happy`), following the speech-to-text
    guide, Steps 7 and 8 (firewall, Wi-Fi settings, `STT_URL` ending in **`/talk`**, OPI PSRAM).
 2. Open the Serial Monitor at **115200**, hold **BOOT**, ask a question, and let go.
 

@@ -6,6 +6,7 @@ secrets*.h
 photo*.jpg
 last_recording*.wav
 memory.md
+robot_key.txt
 happy_key.txt
 build/
 speech-to-text/robots/*/documents/

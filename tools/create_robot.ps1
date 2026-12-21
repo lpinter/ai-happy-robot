@@ -1,6 +1,7 @@
 # Create the folder and files for a new robot: speech-to-text/robots/<name>/
 #   personality.md  its character (edit it)
-#   robot.json      server settings: wake words, voice, speed
+#   robot.json      server settings (wake words, voice, speed), and which firmware (hardware) it has:
+#                   the same as the robot secrets.h is copied from
 #   secrets.h       firmware settings: a copy of another robot's (Wi-Fi, PC address, key), with
 #                   this robot's ROBOT_NAME and its own fallback network name
 # memory.md is made by the server when the robot first learns something.
@@ -32,7 +33,7 @@ function Save($file, $text) {
 # firmware settings: start from another robot's secrets.h, else from the example
 $source = Join-Path (Join-Path $RobotsDir $From) "secrets.h"
 if (-not (Test-Path $source)) {
-    $source = "speech-to-text/firmware/stt_client/secrets.example.h"
+    $source = "speech-to-text/firmware/secrets.example.h"
 }
 $lines = Get-Content $source -Encoding UTF8 |
     Where-Object { $_ -notmatch '^\s*(//\s*)?#define\s+(ROBOT_NAME|AP_SSID|CAMERA_UPSIDE_DOWN)\b' -and
@@ -57,8 +58,16 @@ You are $title, a small desk robot built to learn how AI robotics works.
 - You never use emojis, lists or special symbols, because they don't sound right when spoken.
 "@ + "`n"
 
+# the same kind of robot as the one it's copied from
+$firmware = "happy"
+$fromJson = Join-Path (Join-Path $RobotsDir $From) "robot.json"
+if (Test-Path $fromJson) {
+    $f = (Get-Content $fromJson -Raw -Encoding UTF8 | ConvertFrom-Json).firmware
+    if ($f) { $firmware = $f }
+}
 $robotJson = @"
 {
+  "firmware": "$firmware",
   "wake_words": ["$Name"],
   "voice": "$Voice",
   "speed": 1.0

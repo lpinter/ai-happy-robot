@@ -21,9 +21,9 @@
 // Optional: true if the camera is mounted upside down in this robot's head (default false).
 // #define CAMERA_UPSIDE_DOWN true
 
-// The same secret as in brain/happy_key.txt on the PC. stt_server.py refuses requests that come
+// The same secret as in brain/robot_key.txt on the PC. stt_server.py refuses requests that come
 // through the internet (Cloudflare Tunnel) without it.
-// #define HAPPY_KEY      "a-long-random-secret"
+// #define ROBOT_KEY      "a-long-random-secret"
 // Optional: a Cloudflare Access service token (README), checked by Cloudflare before the PC sees anything.
 // #define CF_ACCESS_ID     "xxxxxxxx.access"
 // #define CF_ACCESS_SECRET "xxxxxxxxxxxxxxxx"

@@ -1,71 +1,78 @@
 """
-Happy's "ears + brain + voice" on the PC.
+The robots' "ears + brain + voice" on the PC.
 
   audio --> Whisper (speech-to-text) --> Gemma in LM Studio --> Kokoro (text-to-speech) --> audio
 
 Endpoints:
-  POST /talk  audio in -> Happy's spoken answer out (what the ESP32 uses)
+  POST /talk  audio in -> the robot's spoken answer out (what the ESP32 uses)
                 response body: raw PCM, 16 kHz, 16-bit LE, mono
-                headers: X-Happy-Text (what you said), X-Happy-Reply (the answer), both URL-encoded,
-                X-Happy-Head (head moves, e.g. "left,right,center"; empty = none),
-                X-Happy-Set (settings to change and save on the robot, e.g. "volume=50"; empty = none),
-                X-Happy-Show ("settings" = show the settings on the display instead of the face,
+                headers: X-Robot-Text (what you said), X-Robot-Reply (the answer), both URL-encoded,
+                X-Robot-Head (head moves, e.g. "left,right,center"; empty = none),
+                X-Robot-Set (settings to change and save on the robot, e.g. "volume=50"; empty = none),
+                X-Robot-Show ("settings" = show the settings on the display instead of the face,
                 "signal" / "hide_signal" = show / hide the Wi-Fi signal bars,
                 "level" / "hide_level" = show / hide the mic level bars,
-                "hear" / "hide_hear" = show what Happy hears as scrolling text instead of the face / hide it,
-                "help" / "hide_help" = show the voice commands Happy knows instead of the face / hide them,
+                "hear" / "hide_hear" = show what the robot hears as scrolling text instead of the face / hide it,
+                "help" / "hide_help" = show the voice commands it knows instead of the face / hide them,
                 "clear" = back to the plain face: hides the help page, the heard text, the settings list,
                 the signal and level bars and the settings-change notice,
                 "see" = "what do you see": after speaking, take a photo and POST it to /see,
                 "look_around" = "look around": after speaking, take a photo to the left, ahead and
                 right and POST them to /see together)
-                request header X-Happy-Wake: 1 -> only answer if the text contains a wake word
-                (hands-free mode); otherwise the response is empty with X-Happy-Ignored: 1
-                request header X-Happy-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
+                request header X-Robot-Wake: 1 -> only answer if the text contains a wake word
+                (hands-free mode); otherwise the response is empty with X-Robot-Ignored: 1
+                request header X-Robot-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
                 current settings and their ranges
-                request header X-Happy-Robot: "furby" -> which robot is talking (none = happy)
-  POST /see   JPEG photo in (Content-Type: image/jpeg) -> what Happy sees, spoken: the same answer
-                as /talk (X-Happy-Reply, X-Happy-Head). The robot sends it after a "see" answer;
+                request header X-Robot-Name: "furby" -> which robot is talking (none = happy)
+                request header X-Robot-Body: "display,head,camera" -> what its body can do (see "Bodies")
+  POST /see   JPEG photo in (Content-Type: image/jpeg) -> what the robot sees, spoken: the same answer
+                as /talk (X-Robot-Reply, X-Robot-Head). The robot sends it after a "see" answer;
                 Gemma looks at the photo and answers the question that asked for it.
                 Several photos ("look around"): the JPEGs one after the other, with request header
-                X-Happy-Photos: "left=31234,ahead=29876,right=33012" (where each was taken, its bytes)
+                X-Robot-Photos: "left=31234,ahead=29876,right=33012" (where each was taken, its bytes)
   POST /stt   audio in -> JSON {"text": ..., "reply": ...}  (no speech, handy for debugging)
   POST /chat  {"text": "..."} -> JSON reply                  (tests LM Studio without a mic)
   POST /say   {"text": "..."} -> WAV file                    (tests the voice; add "chat": true to
-                                                              have Happy answer the text first)
+                                                              have the robot answer the text first)
               /chat and /say also take "robot": "furby" in the JSON
   GET  /health
-  GET  /memory                                               (what Happy remembers long-term)
+  GET  /memory                                               (what the robot remembers long-term)
   GET  /settings                                             (the robot's settings, as last reported)
-  GET  /documents                                            (the documents Happy can answer from;
+  GET  /documents                                            (the documents the robot can answer from;
                                                               &q=question shows the passages it finds)
               all three take ?robot=furby
 
-Several robots: each one sends its name (X-Happy-Robot) and has its own folder, robots/<name>/,
+Several robots: each one sends its name (X-Robot-Name) and has its own folder, robots/<name>/,
 with its personality.md, memory.md and an optional robot.json (wake words, voice; see "robots"
 below), plus its own conversation and settings. Its recordings go to <save-dir>/<name>/.
 They share Whisper, Kokoro and the GPU: when two talk at once,
 the second waits a few seconds longer.
 
-Long-term memory: when Happy learns something worth keeping it adds [REMEMBER: ...] to its answer;
+Long-term memory: when a robot learns something worth keeping it adds [REMEMBER: ...] to its answer;
 the server strips the tag, appends the fact to memory.md, and puts memory.md into the system prompt
 on every request. Edit or delete lines in memory.md by hand any time.
 
-Documents: put .pdf, .txt or .md files in robots/<name>/documents/ and Happy answers from them. The
+Documents: put .pdf, .txt or .md files in robots/<name>/documents/ and that robot answers from them. The
 passages that fit a question are given to Gemma with it (see documents.py); --no-documents = off.
 
-Head moves: when asked to turn its head, Happy adds [HEAD: left, right, center] to its answer; the
-server strips the tag and sends the moves to the ESP32 in X-Happy-Head, which moves servo 1
-(left/right), servo 2 (up/down) and servo 3 (tilt) while Happy speaks.
-Moves: left, right, up, down, tilt left, tilt right, center, shake, nod (directions are Happy's own).
+Bodies: every robot reports what its body can do (X-Robot-Body): "head" (turns, nods and tilts its
+head), "dance" (moves its whole body), "display", "camera", or "none". The AI is told what this robot
+has and what it doesn't, and commands that need something it lacks aren't sent to it. Before a robot has
+talked, BODY_BY_FIRMWARE says what to expect.
+
+Head moves: when asked to turn its head, the robot adds [HEAD: left, right, center] to its answer; the
+server strips the tag and sends the moves to the ESP32 in X-Robot-Head, which moves servo 1
+(left/right), servo 2 (up/down) and servo 3 (tilt) while the robot speaks.
+Moves: left, right, up, down, tilt left, tilt right, center, shake, nod (directions are the robot's own).
+A robot that can only dance (Furby) uses [DANCE] instead, sent as X-Robot-Head: dance.
 
 Settings by voice: the robot keeps settings (volume, pause, ...) in its flash and reports them in
-X-Happy-Settings with every request. When asked to change one, Happy adds [SET: volume=50] (or
+X-Robot-Settings with every request. When asked to change one, the robot adds [SET: volume=50] (or
 [SET: reset]) to its answer; the server strips the tag, checks the names and clamps the values to
-the robot's ranges, and sends them back in X-Happy-Set. The robot applies and saves them.
-"Happy, show settings" skips the AI: the answer is "Here are my settings." with X-Happy-Show:
+the robot's ranges, and sends them back in X-Robot-Set. The robot applies and saves them.
+"Happy, show settings" skips the AI: the answer is "Here are my settings." with X-Robot-Show:
 settings, and the robot lists the setting names and values on its display.
-"Happy, show (wifi) signal" / "hide (wifi) signal" also skip the AI: X-Happy-Show: signal / hide_signal
+"Happy, show (wifi) signal" / "hide (wifi) signal" also skip the AI: X-Robot-Show: signal / hide_signal
 turns the robot's Wi-Fi signal bars on or off; "show (voice/sound) level" / "hide level" (level /
 hide_level) does the same for its mic level bars.
 "Happy, show what you hear" / "hide what you hear" (hear / hide_hear): the robot replaces its face
@@ -75,31 +82,31 @@ a list of the commands it reacts to, or brings the face back. "Happy, clear scre
 (clear) hides everything the display shows (help page, heard text, settings list, signal and level
 bars, the settings-change notice) and brings the face back.
 "Happy, what do you see?" (or "what can you see", "look at this"): the answer is "Let me look." with
-X-Happy-Show: see; the robot turns its camera on, takes one photo, turns it off again and POSTs the
+X-Robot-Show: see; the robot turns its camera on, takes one photo, turns it off again and POSTs the
 photo to /see. Gemma (it must be a model that takes images) looks at it and the robot speaks what it
 sees. The last photo is kept as last_photo.jpg next to the recordings.
 "Happy, look around and tell me where you are" (or "where are you", "what's around you"): the answer
-is "Let me look around." with X-Happy-Show: look_around; the robot turns its head left, straight
-ahead and right, takes a photo at each and POSTs all three to /see. Gemma says where Happy is. They
+is "Let me look around." with X-Robot-Show: look_around; the robot turns its head left, straight
+ahead and right, takes a photo at each and POSTs all three to /see. Gemma says where the robot is. They
 are kept as last_photo_left.jpg, last_photo_ahead.jpg and last_photo_right.jpg.
 
 Audio in (/talk and /stt):
   * Content-Type: application/octet-stream -> raw PCM, 16 kHz, 16-bit LE, mono (ESP32)
   * Content-Type: audio/wav                -> any 16-bit PCM WAV (testing with curl)
-  * request header X-Happy-Noise: N        -> the first N samples are room noise without speech
+  * request header X-Robot-Noise: N        -> the first N samples are room noise without speech
                                               (the ESP32 records it while waiting for the wake word)
 
 Noise filter: before Whisper listens, spectral subtraction removes the room's steady noise using
 that noise clip (or, without one, the quietest moments of the recording). last_recording.wav is
 what the mic heard, last_recording_clean.wav what Whisper heard. Turn it off with --no-denoise.
-Noise alone soon overwrites those two, so the last ones Happy answered are also kept as
+Noise alone soon overwrites those two, so the last ones the robot answered are also kept as
 last_prompt.wav and last_prompt_clean.wav.
 Then a low-cut filter takes away the boom below 200 Hz (--lowcut HZ, 0 = off). Whisper gets no
-initial_prompt on purpose: on noise alone it tends to repeat the prompt, which would contain "Happy".
+initial_prompt on purpose: on noise alone it tends to repeat the prompt, which would contain the robot's name.
 
 From the internet: the robot can reach this server through a Cloudflare Tunnel (cloudflared on this
 PC forwards https://happy.<your-domain>/ to localhost:8000). Such requests (they carry Cf-Connecting-IP)
-must send X-Happy-Key with the secret in happy_key.txt (--key-file); without that file they're all
+must send X-Robot-Key with the secret in robot_key.txt (--key-file); without that file they're all
 refused. GET /health stays open for testing. Requests from the home network need no key.
 
 No ffmpeg needed. LM Studio's server must be running (`lms server start`).
@@ -146,22 +153,26 @@ tts = None           # Kokoro pipelines by language code (a voice's first letter
 tts_lock = Lock()
 args = None
 embedder = None      # turns text into numbers for the document search; None = --no-documents
-# The secret the robot sends (X-Happy-Key) when it talks to the PC through the Cloudflare Tunnel.
-DEFAULT_KEY_FILE = BRAIN_DIR / "happy_key.txt"
-happy_key = ""
+# The secret the robot sends (X-Robot-Key) when it talks to the PC through the Cloudflare Tunnel.
+DEFAULT_KEY_FILE = BRAIN_DIR / "robot_key.txt"
+robot_key = ""
 
 # ---------------------------------------------------------------- robots
-# Several robots can use this server at once. Each one sends its name in X-Happy-Robot (none = "happy")
+# Several robots can use this server at once. Each one sends its name in X-Robot-Name (none = "happy")
 # and has its own folder, robots/<name>/:
 #   personality.md  its character (without it: a plain built-in one)
 #   memory.md       its long-term memory (made when it first learns something)
 #   documents/      optional: .pdf, .txt and .md files it can answer from (see documents.py)
 #   robot.json      optional: {"wake_words": ["furby", "furbie"], "voice": "am_puck", "speed": 1.1,
-#                   "title": "Furby"}  (wake_words default: its name; [] = answer everything)
+#                   "title": "Furby"}  (wake_words default: its name; [] = answer everything;
+#                   "firmware": which sketch make upload uses; here only for BODY_BY_FIRMWARE)
 #   secrets.h       the firmware's Wi-Fi and server settings for this robot (make upload <name>)
 # Its conversation and settings are kept apart from the other robots' too.
 DEFAULT_ROBOT = "happy"
 ROBOT_NAME = re.compile(r"[a-z0-9_-]{1,32}")
+BODY_PARTS = {"head", "dance", "display", "camera"}   # what a robot can report in X-Robot-Body
+# What a robot has until it reports it itself (it hasn't talked yet, e.g. /chat right after a restart)
+BODY_BY_FIRMWARE = {"happy": {"head", "display", "camera"}, "furby": set()}
 robots = {}          # name -> Robot, made on the first request from each robot
 robots_lock = Lock()
 
@@ -198,6 +209,8 @@ class Robot:
         self.memory_lock = Lock()         # its long-term memory file
         self.library = documents.Library(name, self.folder, embedder, args.doc_min_score,
                                          args.doc_passages, {self.title, *self.wake_words}) if embedder else None
+        # what its body can do (BODY_PARTS), as it last reported it
+        self.body = set(BODY_BY_FIRMWARE.get(cfg.get("firmware", "happy"), set()))
         self.settings = {}                # its latest settings report: name -> (value, low, high)
         self.look_question = ""           # what was said to make it look ("what do you see?"), for /see
         try:
@@ -259,7 +272,9 @@ List the moves in order, separated by commas. Moves: left, right, up, down, tilt
 center, shake (no), nod (yes). "left" and "right" turn your head; "tilt left" and "tilt right" lean it.
 Left and right are YOUR left and right. End with center unless they asked you to keep looking somewhere.
 This tag is the one exception to the rule about special symbols: it is removed before you speak.
-Never mention the tag, and only move your head when asked.
+Never mention the tag, and only move your head when asked."""
+
+HEAD_CAMERA_RULES = """
 
 ## Your camera
 Your camera is in your head, so it turns with it: you see in the direction your head is facing.
@@ -267,7 +282,9 @@ You can look around and take pictures of your surroundings to see where you are 
 around you. When the person asks what you see, you take a photo and get it with their question.
 When they ask you to look around or where you are, you turn your head left, straight ahead and
 right, take a photo in each direction, and get them all.
-If you want to look at something, ask them to ask you "what do you see?" or "look around".
+If you want to look at something, ask them to ask you "what do you see?" or "look around"."""
+
+HEAD_EXAMPLES = """
 
 Example:
 Person: {name}, turn your head left and right.
@@ -279,6 +296,48 @@ You: Up to the sky, down to the desk! What should I look at next?
 Person: {name}, tilt your head left and right.
 You: Like a curious puppy! Do I look cute?
 [HEAD: tilt left, tilt right, center]"""
+
+# For robots without a neck: what they do have instead
+DANCE_RULES = """
+
+## Your body (IMPORTANT)
+You have one motor that moves your whole body at once: your eyes, ears and mouth, and you rock back
+and forth. You can't turn your head, nod, walk or move one part on its own. Saying that you move is
+NOT enough: you only move if your answer ends with a dance tag. So whenever the person asks you to
+dance or to move, your answer MUST end with ONE line, exactly like this:
+[DANCE]
+If they ask for a move you can't do, say so in your own style and dance instead.
+This tag is the one exception to the rule about special symbols: it is removed before you speak.
+Never mention the tag, and only dance when asked.
+
+Example:
+Person: {name}, dance for me!
+You: Watch my moves! Are my ears wiggling?
+[DANCE]"""
+
+NO_MOVES_RULES = """
+
+## Your body (IMPORTANT)
+You can't move right now: you can't turn your head, nod, dance or walk. You can only listen and talk.
+When the person asks you to move, say in your own style that you can't. Never pretend that you moved."""
+
+FIXED_CAMERA_RULES = """
+
+## Your camera
+You have a camera that looks straight ahead; you can't turn it. When the person asks what you see or
+where you are, you take a photo and get it with their question.
+If you want to look at something, ask them to hold it in front of you and ask "what do you see?"."""
+
+NO_CAMERA_RULES = """
+
+## Your eyes
+You have no camera: you can't see anything, not the person, the room or what they hold up. When they
+ask what you see or where you are, say in your own style that you can't see. Never make up what you see."""
+
+NO_DISPLAY_RULES = """
+
+## No screen
+You have no screen: you can't show anything, you can only say it."""
 
 SETTINGS_RULES = """
 
@@ -311,18 +370,19 @@ ON_OFF = {"on": 1, "yes": 1, "true": 1, "off": 0, "no": 0, "false": 0}
 REMEMBER_TAG = re.compile(r"\[\s*REMEMBER\s*:\s*(.*?)\s*\]", re.I | re.S)
 HEAD_TAG = re.compile(r"\[\s*HEAD\s*:\s*(.*?)\s*\]", re.I | re.S)
 SET_TAG = re.compile(r"\[\s*SET\s*:\s*(.*?)\s*\]", re.I | re.S)
-UNCLOSED_TAG = re.compile(r"\[\s*(REMEMBER|HEAD|SET)\b.*$", re.I | re.S)   # cut off by max_tokens
-# "Happy, show settings" / "show me your settings": the robot shows them on its display (X-Happy-Show)
+DANCE_TAG = re.compile(r"\[\s*DANCE\b[^\]]*\]", re.I)
+UNCLOSED_TAG = re.compile(r"\[\s*(REMEMBER|HEAD|SET|DANCE)\b.*$", re.I | re.S)   # cut off by max_tokens
+# "Happy, show settings" / "show me your settings": the robot shows them on its display (X-Robot-Show)
 # Whisper often hears a short "show" through the robot's mic as "shoe" or "sure", so those count
 # too (e.g. "Happy shoe sound level!", "sure sound level.").
 SHOW = r"show|shows|shoe|shoes|sure|display"
 SHOW_SETTINGS = re.compile(rf"\b({SHOW}|list)\b.*\bsettings?\b", re.I)
 SHOW_SETTINGS_REPLY = "Here are my settings."
-# Bars on the robot's display, shown or hidden by a fixed command (X-Happy-Show: <name> / hide_<name>):
+# Bars on the robot's display, shown or hidden by a fixed command (X-Robot-Show: <name> / hide_<name>):
 # "Happy, show (wifi) signal" / "hide (wifi) signal", "Happy, show (voice/sound) level" / "hide level",
 # "Happy, show what you hear" / "hide what you hear" (the heard text instead of the face)
 # and "Happy, show help" / "hide help" (the list of voice commands instead of the face)
-BAR_DISPLAYS = {   # name -> (what the person says, Happy's answer to show, to hide)
+BAR_DISPLAYS = {   # name -> (what the person says, the robot's answer to show, to hide)
     "signal": (re.compile(rf"\b({SHOW}|hide)\b.*\bsignal\b", re.I),
                "Here is my Wi-Fi signal.", "Okay, signal hidden."),
     "level": (re.compile(rf"\b({SHOW}|hide)\b.*\blevels?\b", re.I),
@@ -334,13 +394,18 @@ BAR_DISPLAYS = {   # name -> (what the person says, Happy's answer to show, to h
              "Here is what you can ask me.", "Okay, help hidden."),
 }
 # "Happy, clear screen" (or "clear the/your screen/display") / "Happy, hide all" (or "hide
-# everything"): the robot hides everything it shows and goes back to its plain face (X-Happy-Show: clear).
+# everything"): the robot hides everything it shows and goes back to its plain face (X-Robot-Show: clear).
 # Checked before the bars, so "hide all" isn't taken for one of them.
 CLEAR_DISPLAY = re.compile(r"\bclear\s+(the\s+|your\s+)?(screen|display)\b"
                            r"|\bhide\s+(it\s+)?(all|everything)\b", re.I)
 CLEAR_DISPLAY_REPLY = "Okay, back to my face."
+# The same commands to a robot without a display ("show settings" goes to the AI, which knows them)
+NO_DISPLAY_REPLY = "I don't have a screen, so I can't show you that."
+SPOKEN_HELP = "You can ask me anything. You can also tell me to speak louder or quieter, or to wait longer before I answer."
+SPOKEN_HELP_DANCE = " And you can ask me to dance!"
+SPOKEN_HELP_CAMERA = " And you can ask me what I see."
 # "Happy, what do you see?" (or "what can you see", "what are you seeing", "look at this/me"): the
-# robot takes a photo with its camera and sends it to /see (X-Happy-Show: see), and the AI describes it.
+# robot takes a photo with its camera and sends it to /see (X-Robot-Show: see), and the AI describes it.
 LOOK_COMMAND = re.compile(r"\bwhat\s+(do|can|did)\s+(you|u)\s+see\b|\bwhat\s+are\s+(you|u)\s+(seeing|looking\s+at)\b"
                           r"|\blook\s+at\s+(this|that|me|these)\b", re.I)
 LOOK_REPLY = "Let me look."
@@ -350,7 +415,7 @@ LOOK_NOTE = ("\n\n(The attached photo is what your camera sees right now, taken 
              "briefly, in your own style. Don't call it a photo or an image.)")
 # "Happy, look around (and tell me where you are)", "where are you", "what's around you": the robot
 # turns its head left, straight ahead and right, takes a photo at each and sends them all to /see
-# (X-Happy-Show: look_around), and the AI tells where it is. Checked before LOOK_COMMAND.
+# (X-Robot-Show: look_around), and the AI tells where it is. Checked before LOOK_COMMAND.
 LOOK_AROUND_COMMAND = re.compile(r"\blook(ing)?\s+around\b"
                                  r"|\bwhere\s+are\s+(you|u|we)\b(?!\s+(from|going|headed|off))"
                                  r"|\bwhat('s|\s+is)\s+around\s+(you|u|us|here)\b", re.I)
@@ -360,11 +425,16 @@ LOOK_AROUND_NOTE = ("\n\n(You just turned your head and took one photo in each d
                     "in your head; they are attached in this order: {places}. Answer as if you looked "
                     "around with your own eyes: say where you are (what kind of room or place) and "
                     "what is around you, briefly, in your own style. Don't call them photos or images.)")
+# The same for a robot that can't turn its head: one photo, straight ahead
+LOOK_AHEAD_NOTE = ("\n\n(The attached photo is what your camera sees right now, straight ahead of you; you can't "
+                   "turn to look further. Answer as if you are looking with your own eyes: say where you "
+                   "are (what kind of room or place) and what is in front of you, briefly, in your own "
+                   "style. Don't call it a photo or an image.)")
 
 
 def split_photos(body: bytes, header: str):
     """The JPEGs a /see request brings, as [(place, jpeg)]; None if they aren't JPEGs.
-    No header: the whole body is one photo (place ""). X-Happy-Photos "left=31234,ahead=29876,...":
+    No header: the whole body is one photo (place ""). X-Robot-Photos "left=31234,ahead=29876,...":
     the photos one after the other, each this many bytes."""
     if not header:
         return [("", body)] if body[:2] == b"\xff\xd8" else None   # every JPEG starts with FF D8
@@ -438,6 +508,43 @@ def head_moves_from_request(text: str) -> list:
     if len(moves) > 1 and moves[-1] != "center":
         moves.append("center")   # "left and right" -> come back to the middle afterwards
     return moves[:MAX_HEAD_MOVES]
+
+
+# Backup for a dancing robot when the model forgets its tag. Only clear requests, not "do you like to dance?"
+DANCE_REQUEST = re.compile(r"\bdance\s+(for|with)\s+(me|us)\b|\bdo\s+(a|your)\s+(\w+\s+)?dance\b"
+                           r"|\b(can|could|will)\s+you\s+(please\s+)?dance\b"
+                           r"|\b(move|wiggle|shake|flap)\s+your\s+(ears?|eyes?|mouth|body)\b", re.I)
+
+
+# ---------------------------------------------------------------- bodies (what each robot can do)
+
+def parse_body(header: str) -> set:
+    """ "display,head,camera" -> {"display", "head", "camera"}, "none" -> set()"""
+    return {p.strip() for p in (header or "").lower().split(",")} & BODY_PARTS
+
+
+def body_rules(robot: Robot) -> str:
+    """What the AI has to know about this robot's body: what it can do, and how, and what it can't."""
+    if args.no_head:
+        return ""
+    body = robot.body
+    rules = ""
+    if "head" in body:
+        rules += HEAD_RULES
+        rules += HEAD_CAMERA_RULES if "camera" in body else NO_CAMERA_RULES
+        rules += HEAD_EXAMPLES.format(name=robot.title)
+    else:
+        rules += DANCE_RULES.format(name=robot.title) if "dance" in body else NO_MOVES_RULES
+        rules += FIXED_CAMERA_RULES if "camera" in body else NO_CAMERA_RULES
+    if "display" not in body:
+        rules += NO_DISPLAY_RULES
+    return rules
+
+
+def spoken_help(robot: Robot) -> str:
+    """ "show help" for a robot without a display."""
+    return (SPOKEN_HELP + (SPOKEN_HELP_DANCE if "dance" in robot.body else "")
+            + (SPOKEN_HELP_CAMERA if "camera" in robot.body else ""))
 
 
 # ---------------------------------------------------------------- settings (kept on the robot)
@@ -695,7 +802,7 @@ def remember(robot: Robot, facts: list) -> list:
 
 
 def system_prompt(robot: Robot, settings: dict = None) -> str:
-    prompt = robot.personality + ("" if args.no_head else HEAD_RULES.format(name=robot.title))
+    prompt = robot.personality + body_rules(robot)
     if settings and not args.no_settings:
         listed = "\n".join(f"- {k} = {num(v)} ({num(lo)}-{num(hi)}): {SETTING_HELP.get(k, '')}".rstrip(": ")
                            for k, (v, lo, hi) in settings.items())
@@ -724,7 +831,7 @@ def ask_llm(robot: Robot, text: str, settings: dict = None, photos: list = None)
     if robot.library and not photos:
         try:
             found = robot.library.search(text)
-        except Exception as e:   # the documents are an extra: without them Happy still answers
+        except Exception as e:   # the documents are an extra: without them the robot still answers
             print(f"  (documents not searched: {e})")
             found = []
         if found:
@@ -735,6 +842,8 @@ def ask_llm(robot: Robot, text: str, settings: dict = None, photos: list = None)
     if photos:
         if len(photos) == 1 and not photos[0][0]:
             note = LOOK_NOTE
+        elif len(photos) == 1:
+            note = LOOK_AHEAD_NOTE
         else:
             note = LOOK_AROUND_NOTE.format(places=", ".join(PHOTO_PLACES.get(p, p) for p, _ in photos))
         content = [{"type": "text", "text": text + note}] + \
@@ -765,17 +874,23 @@ def ask_llm(robot: Robot, text: str, settings: dict = None, photos: list = None)
                                           "Is the server running? (lms server start)"}
     raw = (data["choices"][0]["message"].get("content") or "").strip()
     facts = REMEMBER_TAG.findall(raw)
-    moves = head_moves(HEAD_TAG.findall(raw))
+    moves = head_moves(HEAD_TAG.findall(raw)) if "head" in robot.body else []
+    if "head" not in robot.body and "dance" in robot.body and (DANCE_TAG.search(raw) or HEAD_TAG.search(raw)):
+        moves = ["dance"]
     changes = setting_changes(SET_TAG.findall(raw), settings) if settings and not args.no_settings else []
-    reply = UNCLOSED_TAG.sub("", SET_TAG.sub("", HEAD_TAG.sub("", REMEMBER_TAG.sub("", raw)))).strip()   # never speak the tags
+    reply = UNCLOSED_TAG.sub("", SET_TAG.sub("", HEAD_TAG.sub("", DANCE_TAG.sub("", REMEMBER_TAG.sub("", raw))))).strip()   # never speak the tags
     if not moves and not args.no_head:
-        moves = head_moves_from_request(text)
+        if "head" in robot.body:
+            moves = head_moves_from_request(text)
+        elif "dance" in robot.body and not photos and DANCE_REQUEST.search(text):
+            moves = ["dance"]
         if moves:
-            print("  (no [HEAD] tag from the model; using the moves from what you said)")
+            print("  (no move tag from the model; using the moves from what you said)")
     saved = remember(robot, facts)
 
     # the history keeps the head tag, so the model sees itself using it (and keeps doing so)
-    remembered_reply = reply + (f"\n[HEAD: {', '.join(moves)}]" if moves else "") \
+    move_tag = "\n[DANCE]" if moves == ["dance"] else f"\n[HEAD: {', '.join(moves)}]" if moves else ""
+    remembered_reply = reply + move_tag \
                               + (f"\n[SET: {', '.join(changes)}]" if changes else "")
     with robot.history_lock:
         # document passages and photos aren't kept (too big to send every time): only that there was a photo
@@ -837,7 +952,7 @@ def speak(text: str, rate: int = SAMPLE_RATE, voice: str = None, speed: float = 
                                                                        split_pattern=SENTENCE_SPLIT)]
     if not parts:
         return np.zeros(0, dtype=np.float32)
-    # a clear pause after every sentence: natural, and the robot listens in it (you can interrupt Happy)
+    # a clear pause after every sentence: natural, and the robot listens in it (you can interrupt it)
     gap = np.zeros(int(SENTENCE_GAP_S * TTS_RATE), dtype=np.float32)
     audio = np.concatenate([x for p in parts for x in (p, gap)][:-1]).astype(np.float32)
     peak = float(np.max(np.abs(audio)))
@@ -890,10 +1005,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send_json(400, {"error": f"bad audio: {e}"})
             return None
-        # X-Happy-Noise: N = the first N samples are room noise without speech (ESP32)
+        # X-Robot-Noise: N = the first N samples are room noise without speech (ESP32)
         noise = None
         try:
-            noise_n = int(self.headers.get("X-Happy-Noise") or 0)
+            noise_n = int(self.headers.get("X-Robot-Noise") or 0)
         except ValueError:
             noise_n = 0
         if not is_wav and 0 < noise_n < len(audio):
@@ -903,16 +1018,21 @@ class Handler(BaseHTTPRequestHandler):
         return clean_audio(audio, noise, robot.recordings)
 
     def _robot(self, name: str = None):
-        """The robot this request is for: `name`, else the X-Happy-Robot header, else Happy.
+        """The robot this request is for: `name`, else the X-Robot-Name header, else Happy.
         Sends an error and returns None for a name that isn't allowed."""
-        robot = get_robot(name or self.headers.get("X-Happy-Robot"))
+        robot = get_robot(name or self.headers.get("X-Robot-Name"))
         if robot is None:
             self._send_json(400, {"error": "robot name: 1-32 of a-z, 0-9, - and _"})
+            return None
+        reported = self.headers.get("X-Robot-Body")   # older firmware sends none: keep what we expect
+        if reported is not None and parse_body(reported) != robot.body:
+            robot.body = parse_body(reported)
+            print(f"[{robot.name}] body: {', '.join(sorted(robot.body)) or 'only listens and talks'}")
         return robot
 
     def _robot_settings(self, robot: Robot) -> dict:
-        """The settings the robot sent with this request (X-Happy-Settings); remembered for /chat."""
-        found = parse_robot_settings(self.headers.get("X-Happy-Settings"))
+        """The settings the robot sent with this request (X-Robot-Settings); remembered for /chat."""
+        found = parse_robot_settings(self.headers.get("X-Robot-Settings"))
         if found:
             robot.settings = found
         return found
@@ -936,7 +1056,12 @@ class Handler(BaseHTTPRequestHandler):
             result["ignored"] = True
             print("  (ignored: no wake word)")
             return result
+        has = robot.body
         if result["text"] and CLEAR_DISPLAY.search(result["text"]):
+            if "display" not in has:
+                result.update(reply=NO_DISPLAY_REPLY)
+                print(f"{me} {NO_DISPLAY_REPLY}")
+                return result
             # a fixed command, no AI needed: the robot hides everything and shows its plain face
             result.update(reply=CLEAR_DISPLAY_REPLY, show="clear")
             print(f"{me} {CLEAR_DISPLAY_REPLY}  (display: clear)")
@@ -946,23 +1071,28 @@ class Handler(BaseHTTPRequestHandler):
             # a fixed command, no AI needed: the robot shows or hides its signal / level bars,
             # the heard text or the help page
             show, reply = bars
+            if "display" not in has:   # nothing to show it on: say it instead, if it can be said
+                result.update(reply=spoken_help(robot) if show == "help" else NO_DISPLAY_REPLY)
+                print(f"{me} {result['reply']}  (no display)")
+                return result
             result.update(reply=reply, show=show)
             print(f"{me} {reply}  (display: {show})")
             return result
-        if result["text"] and LOOK_AROUND_COMMAND.search(result["text"]):
+        # without a camera or a display, the AI answers these itself: it knows it can't see, and its settings
+        if "camera" in has and result["text"] and LOOK_AROUND_COMMAND.search(result["text"]):
             # a fixed command, no AI yet: the robot says "Let me look around.", turns its head and
             # sends a photo from each direction to /see
             robot.look_question = result["text"]
             result.update(reply=LOOK_AROUND_REPLY, show="look_around")
             print(f"{me} {LOOK_AROUND_REPLY}  (camera: look around)")
             return result
-        if result["text"] and LOOK_COMMAND.search(result["text"]):
+        if "camera" in has and result["text"] and LOOK_COMMAND.search(result["text"]):
             # a fixed command, no AI yet: the robot says "Let me look.", then sends a photo to /see
             robot.look_question = result["text"]
             result.update(reply=LOOK_REPLY, show="see")
             print(f"{me} {LOOK_REPLY}  (camera: take a photo)")
             return result
-        if result["text"] and SHOW_SETTINGS.search(result["text"]):
+        if "display" in has and result["text"] and SHOW_SETTINGS.search(result["text"]):
             # a fixed command, no AI needed: the robot draws its settings instead of the face
             result.update(reply=SHOW_SETTINGS_REPLY, show="settings")
             print(f"{me} {SHOW_SETTINGS_REPLY}  (settings on the display)")
@@ -974,15 +1104,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _allowed(self) -> bool:
         """Requests from the home network are always fine. From the internet (the Cloudflare Tunnel)
-        they need X-Happy-Key = happy_key.txt; without a key file they're all refused."""
+        they need X-Robot-Key = robot_key.txt; without a key file they're all refused."""
         if not from_internet(self):
             return True
-        sent = (self.headers.get("X-Happy-Key") or "").encode("utf-8")
-        if happy_key and hmac.compare_digest(sent, happy_key.encode("utf-8")):
+        sent = (self.headers.get("X-Robot-Key") or "").encode("utf-8")
+        if robot_key and hmac.compare_digest(sent, robot_key.encode("utf-8")):
             return True
         who = self.headers.get("Cf-Connecting-IP") or self.client_address[0]
         print(f"[{who}] refused {self.command} {self.path}: "
-              + ("wrong or missing X-Happy-Key" if happy_key else f"no key file ({args.key_file})"))
+              + ("wrong or missing X-Robot-Key" if robot_key else f"no key file ({args.key_file})"))
         self._send_json(403, {"error": "forbidden"})
         return False
 
@@ -1021,7 +1151,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send_json(503, {"error": f"can't search: {e}"})
             self._send_json(200, answer)
         else:
-            self._send_json(200, {"robot": robot.name,
+            self._send_json(200, {"robot": robot.name, "body": sorted(robot.body),
                                   "settings": {k: {"value": v, "min": lo, "max": hi}
                                                for k, (v, lo, hi) in robot.settings.items()},
                                   "note": "as the robot last reported them; it sends them with every recording"})
@@ -1049,7 +1179,7 @@ class Handler(BaseHTTPRequestHandler):
         audio = robot and self._read_audio(robot)
         if audio is None:
             return
-        need_name = self.headers.get("X-Happy-Wake") == "1" and bool(robot.wake_words)
+        need_name = self.headers.get("X-Robot-Wake") == "1" and bool(robot.wake_words)
         # robot firmware without settings sends none: then don't offer the AI any settings
         result = self._hear_and_answer(robot, audio, need_name, self._robot_settings(robot))
         keep_prompt(result, robot.recordings)
@@ -1059,7 +1189,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_speech(robot, result, reply)
 
     def _send_speech(self, robot: Robot, result: dict, reply: str):
-        """Speaks `reply` and sends it with the X-Happy-* headers (the answer to /talk and /see)."""
+        """Speaks `reply` and sends it with the X-Robot-* headers (the answer to /talk and /see)."""
         t0 = time.time()
         speech = speak(reply, voice=robot.voice, speed=robot.speed)
         if len(speech):
@@ -1067,24 +1197,24 @@ class Handler(BaseHTTPRequestHandler):
         q = lambda s: urllib.parse.quote(s or "", safe=" ,.!?'")
         # 200 with an empty body = nothing to say (e.g. Whisper heard nothing)
         self._send(200, float_to_pcm16(speech), "audio/L16; rate=16000; channels=1",
-                   {"X-Happy-Text": q(result.get("text")), "X-Happy-Reply": q(reply),
-                    "X-Happy-Head": ",".join(result.get("head") or []),
-                    "X-Happy-Set": ",".join(result.get("set") or []),
-                    "X-Happy-Show": result.get("show") or "",
-                    "X-Happy-Ignored": "1" if result.get("ignored") else "0"})
+                   {"X-Robot-Text": q(result.get("text")), "X-Robot-Reply": q(reply),
+                    "X-Robot-Head": ",".join(result.get("head") or []),
+                    "X-Robot-Set": ",".join(result.get("set") or []),
+                    "X-Robot-Show": result.get("show") or "",
+                    "X-Robot-Ignored": "1" if result.get("ignored") else "0"})
 
     def _see(self):
         """The photo the robot took after "what do you see?", or the photos after "look around"
-        (the JPEGs one after the other, X-Happy-Photos: "left=31234,ahead=29876,right=33012" = where
+        (the JPEGs one after the other, X-Robot-Photos: "left=31234,ahead=29876,right=33012" = where
         each was taken and how many bytes it is): Gemma looks at them and answers."""
         robot = self._robot()
         if robot is None:
             return
         body = self._read_body()
-        photos = split_photos(body, self.headers.get("X-Happy-Photos"))
+        photos = split_photos(body, self.headers.get("X-Robot-Photos"))
         if photos is None:
             return self._send_json(400, {"error": "send JPEG photos (Content-Type: image/jpeg; several: "
-                                                  "one after the other, with X-Happy-Photos: place=bytes,...)"})
+                                                  "one after the other, with X-Robot-Photos: place=bytes,...)"})
         if robot.recordings:   # keep them, to see what the robot saw
             for place, jpeg in photos:
                 Path(robot.recordings, f"last_photo{'_' + place if place else ''}.jpg").write_bytes(jpeg)
@@ -1139,8 +1269,8 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    global model, tts, args, happy_key, embedder
-    p = argparse.ArgumentParser(description="Happy: Whisper + LM Studio + Kokoro server")
+    global model, tts, args, robot_key, embedder
+    p = argparse.ArgumentParser(description="Robots: Whisper + LM Studio + Kokoro server")
     p.add_argument("--model", default="large-v3-turbo",
                    help="Whisper model: tiny, base, small, medium, large-v3, large-v3-turbo (= turbo; .en = English-only)")
     p.add_argument("--language", default="en", help="e.g. en, hu, de; 'auto' to detect")
@@ -1165,9 +1295,9 @@ def main():
     p.add_argument("--doc-min-score", type=float, default=0.70,
                    help="how well a passage must fit the question; higher = documents are used less often")
     p.add_argument("--no-llm", action="store_true", help="speech-to-text only, skip LM Studio")
-    p.add_argument("--no-head", action="store_true", help="don't tell Happy it can turn its head")
+    p.add_argument("--no-head", action="store_true", help="don't tell the robots what their bodies can do (head, camera, ...)")
     p.add_argument("--no-settings", action="store_true",
-                   help="don't let Happy change the robot's settings (volume, pause, ...) by voice")
+                   help="don't let the robots change their settings (volume, pause, ...) by voice")
     p.add_argument("--voice", default="af_heart",
                    help="Kokoro voice, e.g. af_heart, af_bella, am_michael, bm_george, am_puck "
                         "(a robot's robot.json can choose another)")
@@ -1182,14 +1312,14 @@ def main():
                    help="low-cut filter before Whisper: takes away the boom below this many Hz "
                         "(0 = off)")
     p.add_argument("--key-file", default=str(DEFAULT_KEY_FILE),
-                   help="secret the robot must send (X-Happy-Key) on requests from the internet "
+                   help="secret the robot must send (X-Robot-Key) on requests from the internet "
                         "(Cloudflare Tunnel); without this file those requests are refused")
     args = p.parse_args()
     try:
-        happy_key = Path(args.key_file).read_text(encoding="utf-8").strip()
+        robot_key = Path(args.key_file).read_text(encoding="utf-8").strip()
     except OSError:
-        happy_key = ""
-    print(f"Internet requests: {'need the key in ' + args.key_file if happy_key else 'refused (no key file)'}")
+        robot_key = ""
+    print(f"Internet requests: {'need the key in ' + args.key_file if robot_key else 'refused (no key file)'}")
     if args.language == "auto":
         args.language = None
 
