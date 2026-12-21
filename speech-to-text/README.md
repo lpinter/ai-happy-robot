@@ -431,6 +431,7 @@ Microphone settings you can adjust in the sketch:
 |---------|---------|-------------------|
 | `MIC_SLOT` | `0` | Whisper always hears nothing and `peak` in the server window is near 0: try `1` |
 | `GAIN_SHIFT` | `14` | The recording is too quiet (`13`) or distorted (`15`) |
+| `MIC_LOWCUT_HZ` | `100` | The sketch removes everything below this (slow drift, rumble) from both mics before it measures the level. Raise it (e.g. `150`) if low rumble still counts as noise |
 | `MAX_SECONDS_QUIET` | `20` | The longest recording in a quiet room. You want longer questions (raise it). It's only a safety limit: a recording normally ends at the first pause |
 | `MAX_SECONDS_NOISY` | `10` | The longest recording in a noisy room, where the noise could keep a recording going |
 | `QUIET_ROOM_NOISE` | `100` | The room counts as quiet while its base noise is below this. Set `SHOW_LEVELS = true` and read `noise` in a room you call quiet and one you call noisy, then pick a value between them. Each recording prints `quiet room, up to 20 s` or `noisy room, up to 10 s` |
@@ -560,7 +561,7 @@ whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `
 - Where Happy is: "Happy, look around and tell me where you are" (or "where are you", "what's
   around you") makes Happy say "Let me look around." The camera is in its head, so it turns its
   head left, straight ahead and right (`LOOK_AROUND_PAN` degrees), tilted up 20 degrees
-  (`LOOK_UP`), and takes a photo at each spot,
+  (`LOOK_UP`), and takes a photo at each spot right away (no 3-second preview like "what do you see?"),
   then turns back and sends all three to `/see` together. Gemma says what kind of place it is and
   what's around. The photos are saved as `last_photo_left.jpg`, `last_photo_ahead.jpg` and
   `last_photo_right.jpg`. Without servos it takes one photo straight ahead

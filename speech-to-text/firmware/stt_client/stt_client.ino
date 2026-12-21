@@ -63,7 +63,7 @@
 // says what it sees (see "camera" below).
 // "Happy, look around and tell me where you are" (or "where are you", "what's around you"): Happy
 // says "Let me look around.", turns its camera on, turns its head left, straight ahead and right,
-// takes a photo at each, then turns back and sends the three photos to /see together. Gemma tells
+// takes a photo at each (right away, no 3 seconds of preview), then turns back and sends the three photos to /see together. Gemma tells
 // where Happy is and what is around it (see lookAround below).
 //
 // Board: ESP32S3 Dev Module, Flash 16MB, PSRAM "OPI PSRAM" (needed for the buffers).
@@ -158,6 +158,7 @@ const int QUIET_ROOM_NOISE  = 100;  // quiet room = base noise below this (SHOW_
 const int MAX_SECONDS = max(MAX_SECONDS_QUIET, MAX_SECONDS_NOISY);   // the buffer holds the longer one
 const int MIC_SLOT    = 0;       // L/R tied to GND -> left slot (0). If text is always empty and peak ~0, try 1.
 const int GAIN_SHIFT  = 14;      // 32-bit sample >> 16 = plain 16-bit; >> 14 adds ~12 dB (INMP441 is quiet)
+const float MIC_LOWCUT_HZ = 100; // removes everything below this from both mics (slow drift, rumble), before the level is measured
 
 // MAX98357A wiring (from the README / amp_test)
 const int PIN_AMP_BCLK = 40;
@@ -1848,16 +1849,36 @@ void wifiTask(void*) {
   }
 }
 
+// Low-cut filter (2nd-order Butterworth high-pass), one per mic. The INMP441s' signal can drift slowly
+// (a few Hz): you can't hear it, but it made the level, the base noise and the sound direction wrong.
+struct LowCut {
+  float b0, a1, a2, z1 = 0, z2 = 0;
+  explicit LowCut(float hz) {
+    float k = tanf(PI * hz / SAMPLE_RATE);
+    b0 = 1 / (1 + 1.41421356f * k + k * k);
+    a1 = 2 * (k * k - 1) * b0;
+    a2 = (1 - 1.41421356f * k + k * k) * b0;
+  }
+  float operator()(float x) {
+    float y = b0 * x + z1;
+    z1 = -2 * b0 * x - a1 * y + z2;
+    z2 = b0 * x - a2 * y;
+    return y;
+  }
+};
+
 // Reads one block from the mic hardware: 16-bit mono of both mics, and the loudness of the main
 // one (RMS with the DC offset removed). Only micTask calls this.
 void micReadRaw(MicBlock& m) {
   static int32_t frame[2 * BLOCK];   // stereo frames of 32-bit samples
+  static LowCut cutA(MIC_LOWCUT_HZ), cutB(MIC_LOWCUT_HZ);   // the same filter for both, so the direction stays right
   size_t got = i2s.readBytes((char*)frame, sizeof(frame)) / sizeof(int32_t);
   size_t n = 0;
   int64_t sum = 0, sumSq = 0;
   for (size_t i = 0; i + 1 < got; i += 2) {
-    int32_t s = constrain(frame[i + MIC_SLOT] >> GAIN_SHIFT, -32768, 32767);
-    int32_t o = constrain(frame[i + 1 - MIC_SLOT] >> GAIN_SHIFT, -32768, 32767);
+    // filter first, then limit to 16 bits: the drift doesn't use up the range
+    int32_t s = constrain((int32_t)cutA(frame[i + MIC_SLOT] >> GAIN_SHIFT), -32768, 32767);
+    int32_t o = constrain((int32_t)cutB(frame[i + 1 - MIC_SLOT] >> GAIN_SHIFT), -32768, 32767);
     m.b[n] = (int16_t)o;           // second mic: only used for the sound direction
     m.a[n++] = (int16_t)s;
     sum += s;
@@ -2541,6 +2562,28 @@ camera_fb_t* snapPhoto(int previewMs) {
   return fb;
 }
 
+// With the camera already on: takes one photo right away, no preview (for "look around"). The first
+// dropFrames frames are thrown away: the camera keeps one from before the head turned. percent = how
+// full the bar under the photo is. nullptr = failed. Give it back with esp_camera_fb_return().
+camera_fb_t* snapNow(int dropFrames, int percent) {
+  for (int i = 0; i < dropFrames; i++) {
+    camera_fb_t* old = esp_camera_fb_get();
+    if (!old) break;
+    esp_camera_fb_return(old);
+  }
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    Serial.println("Camera: no frame");
+    return nullptr;
+  }
+  if (SHOW_FACE) {
+    showPreview(fb, percent);            // stays up while the head turns to the next spot
+    previewThinking = false;
+    face = FACE_PREVIEW;
+  }
+  return fb;
+}
+
 // Turns the camera on and takes one photo after CAMERA_PREVIEW_MS (see snapPhoto). nullptr = failed
 // (the camera is off again). Give it back with esp_camera_fb_return() and turn the camera off with
 // esp_camera_deinit().
@@ -2654,9 +2697,11 @@ bool lookAndTell() {
 
 // "Happy, look around": the head turns left, straight ahead and right with the camera on, one
 // photo at each, tilted up by LOOK_UP. The camera is in the head, so each photo shows that direction.
-const float  LOOK_AROUND_PAN = 30;          // degrees to each side (at most NECK_RANGE[0])
-const int    LOOK_AROUND_PREVIEW_MS = 1200; // before the 2nd and 3rd photo: the head has stopped and
-                                            // the exposure settles (the 1st waits CAMERA_PREVIEW_MS)
+const float  LOOK_AROUND_PAN = 70;          // degrees to each side (at most NECK_RANGE[0]). The camera sees
+                                            // ~73 degrees wide, so neighbouring photos overlap ~15%
+const int    LOOK_AROUND_DROP_FIRST = 5;    // no preview or waiting before these photos, only frames thrown
+const int    LOOK_AROUND_DROP = 2;          // away: 1st photo = the exposure settles after turning the camera
+                                            // on, the others = frames from before the head stopped
 const size_t LOOK_AROUND_MAX = 600 * 1024;  // room for the three JPEGs (PSRAM; ~30-80 KB each)
 uint8_t* aroundBuf = nullptr;
 
@@ -2686,7 +2731,7 @@ bool lookAround() {
   for (int i = 0; i < count; i++) {
     const Spot& s = canTurn ? spots[i] : spots[1];
     if (canTurn) turnHeadTo(s.pan, LOOK_UP);
-    camera_fb_t* fb = snapPhoto(i == 0 ? CAMERA_PREVIEW_MS : LOOK_AROUND_PREVIEW_MS);
+    camera_fb_t* fb = snapNow(i == 0 ? LOOK_AROUND_DROP_FIRST : LOOK_AROUND_DROP, (i + 1) * 100 / count);
     if (!fb) break;
     if (used + fb->len <= LOOK_AROUND_MAX) {
       memcpy(aroundBuf + used, fb->buf, fb->len);
@@ -2899,6 +2944,7 @@ void setup() {
   wifiLock = xSemaphoreCreateMutex();
   connectWifi();
   xTaskCreatePinnedToCore(wifiTask, "wifi", 4096, nullptr, 1, nullptr, 0);
+  flushMic(ECHO_FLUSH_MS);       // drop what the mics picked up during start-up (servos, the mics settling)
 
   Serial.printf("Robot: %s (the PC answers with this robot's personality and memory)\n", ROBOT_NAME);
   if (USE_SERVOS) Serial.printf("Ready. Say \"%s, ...\" (BOOT push-to-talk is off: servo 3 uses GPIO 0).\n", ROBOT_NAME);
