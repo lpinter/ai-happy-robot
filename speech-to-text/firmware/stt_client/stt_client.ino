@@ -37,6 +37,10 @@
 // In a noisy room the two mics also tell who is talking: only sound from the direction of the
 // person who said "Happy" keeps the recording going, so other people talking don't (FOLLOW_SPEAKER_*).
 //
+// Fluid conversation: micTask reads the mic all the time into a ring buffer, also while Happy thinks
+// and speaks. Talking while it thinks: Happy lets you finish, answers, then answers what you said
+// (LISTEN_WHILE_THINKING). Talking while it speaks: it stops and listens to you (BARGE_IN).
+//
 // Settings by voice: "Happy, speak a bit quieter" changes the volume and saves it in the ESP32's
 // flash, so it's kept after a restart (see "settings you can change by voice" below).
 // "Happy, show settings" lists the setting names and values on the display instead of the face
@@ -181,14 +185,45 @@ const float NOISY_END_MAX     = 0.5f;     // ...but never above half your own sp
 const int   NOISY_VOICE_RESET_MS = 150;   // noisy room: a sound must last this long to break a silence
 const int   NOISE_CLIP_MS = 500;    // this much pure room noise goes to the PC with each recording (0 = off)
 const int   START_MS      = 80;     // this much loud sound in a row starts a recording
-const int   SILENCE_MS    = 3000;    // this much quiet ends the recording, and it's sent to the PC right away
+const int   SILENCE_MS    = 1200;   // this much quiet ends the recording, and it's sent to the PC right away
 const float SILENCE_DROP  = 0.15f;  // > 0: quiet also = below this share of your loudest moment in the
                                     // recording (ignores short room sounds far quieter than your voice)
 const int   VOICE_RESET_MS = 50;    // a sound must last this long to break a silence (clicks don't count)
 const int   PREROLL_MS    = 300;    // sound kept from just before the start, so the first word isn't cut
 const int   MIN_SPEECH_MS = 300;    // shorter sounds (a clap, a door) are ignored
-const int   FOLLOW_UP_MS  = 8000;   // after Happy answers, you can reply without saying "Happy" (0 = off)
+const int   FOLLOW_UP_MS  = 30000;  // after Happy answers, you can reply without saying "Happy" (0 = off)
 const int   ECHO_FLUSH_MS = 300;    // after Happy speaks, throw away this much mic input (its own echo)
+
+// Fluid conversation: a separate task (micTask) reads the mic all the time into a ring buffer, so
+// nothing you say is lost while Happy is busy.
+const int   MIC_RING_SECONDS = 12;  // how much unheard mic input the buffer keeps (PSRAM, ~64 KB per second)
+// Talking while Happy thinks: once the answer has arrived, Happy first lets you finish, then speaks,
+// then sends what you said (as a follow-up, no name needed).
+const bool  LISTEN_WHILE_THINKING = true;
+const int   THINKING_START_MS = 200; // this much loud sound in a row while Happy thinks counts as talking
+// Interrupting (barge-in): start talking while Happy speaks and it stops and listens to you (at its
+// next pause between sentences, see PAUSE_* below), or pat its head (USE_TOUCH).
+// While it's speaking, the mic also hears Happy's own voice (the echo), so there your voice must be
+// louder than BARGE_MARGIN x the echo Happy expects (it learns how loud its echo is as it speaks).
+const bool  BARGE_IN      = true;   // false = Happy always finishes what it's saying
+const int   BARGE_MS      = 250;    // this much of your voice in a row interrupts Happy
+const float BARGE_MARGIN  = 3.5f;   // Original value:2.5f, 3.0f is too small, 3.5f is OK Happy stops by itself in mid-answer? raise it. Hard to interrupt? lower it
+const float BARGE_FLOOR   = 1.0f;   // and always at least 1x the level that wakes Happy
+// In Happy's pauses (the server leaves one after every sentence) the echo is gone, so there it hears
+// you clearly. The speaker is usually so close to the mics that this is the only way talking works.
+const float PAUSE_OUT_LEVEL = 150;  // Happy's playback below this (for ~240 ms) = a pause
+const int   PAUSE_START_MS  = 48;   // this much voice in a pause makes Happy hold its speech and listen...
+const int   PAUSE_HOLD_MS   = 400;  // ...for this long, with the speaker quiet...
+const float PAUSE_VOICE_SHARE = 0.35f; // ...and if this share of it was loud, it stops (else goes on)
+// Head pat: the copper pad on top of the head (firmware/tests/touch_test) stops Happy at once.
+const bool  USE_TOUCH     = false;  // true once the pad is connected to PIN_TOUCH
+const int   PIN_TOUCH     = 3;
+const float TOUCH_TRIGGER = 1.3f;   // a touch reads at least 1.3x the untouched level
+const float ECHO_GAIN_START = 6.0f; // the first guess of echo loudness / playback loudness: on purpose far too
+                                    // high, so right after start-up only a loud voice interrupts. It then sinks
+                                    // to the real echo while Happy speaks (after about 5 s of talking)
+const float ECHO_LEARN_DOWN = 0.005f; // how fast it sinks (per 16 ms block); higher = sensitive sooner
+const bool  SHOW_BARGE    = true;  // print mic level vs. echo while Happy speaks, twice a second (for tuning)
 
 const size_t BLOCK    = 256;                          // mono samples per mic read
 const int    BLOCK_MS = BLOCK * 1000 / SAMPLE_RATE;   // = 16 ms
@@ -205,6 +240,16 @@ const size_t MAX_REPLY_BYTES = (size_t)SAMPLE_RATE * 2 * MAX_REPLY_SECONDS;
 int16_t block[BLOCK];            // one mic read
 int16_t preroll[PREROLL];        // ring buffer: the last PREROLL_MS while waiting for speech
 int16_t otherMic[BLOCK];         // the same read from the second mic (the slot that isn't MIC_SLOT)
+// The mic ring buffer (see micTask): micTask adds blocks at micHead, readBlock takes them at micTail.
+// Both only ever count up; block i is in slot i % MIC_RING_BLOCKS.
+struct MicBlock { int16_t a[BLOCK], b[BLOCK]; float level; uint16_t n; };   // a = MIC_SLOT, b = the other mic
+const uint32_t MIC_RING_BLOCKS = (uint32_t)MIC_RING_SECONDS * 1000 / BLOCK_MS;
+MicBlock* micRing = nullptr;     // in PSRAM
+volatile uint32_t micHead = 0, micTail = 0;
+portMUX_TYPE micMux = portMUX_INITIALIZER_UNLOCKED;
+SemaphoreHandle_t micReady;      // given after every new block
+float echoGain = ECHO_GAIN_START; // Happy's echo at the mic / its playback loudness (learned in playReply)
+size_t pendingSamples = 0;       // pcm holds something you said while Happy was thinking, to send next
 float noise = MIN_LEVEL / NOISE_FACTOR;   // the room's base noise level (a guess until measured)
 float noisePeak = noise;         // how loud the noise's own loud moments get (NOISE_PEAK_PERCENTILE)
 float noiseLevels[NOISE_BLOCKS]; // the levels of the last NOISE_WINDOW_MS of waiting (ring buffer)
@@ -1142,7 +1187,7 @@ struct Setting { const char* name; const char* label; volatile float* value; flo
 const Setting SETTINGS[] = {
   {"volume",     "volume",     &volumeNow,    VOLUME,                 0,                  100,  false},  // %
   {"pause",      "pause - s wait fr you",      &pauseNow,     SILENCE_MS / 1000.0f,   0.3f,               5,    false},  // s of quiet that end a recording
-  {"follow_up",  "follow up - s no wake",  &followUpNow,  FOLLOW_UP_MS / 1000.0f, 0,                  30,   false},  // s to reply without the name
+  {"follow_up",  "follow up - s no wake",  &followUpNow,  FOLLOW_UP_MS / 1000.0f, 0,                  60,   false},  // s to reply without the name
   {"wake_level", "wake level - mic sens", &wakeLevelNow, MIN_LEVEL,              END_MIN_LEVEL + 50, 1500, false},  // loudness that starts a recording
 };
 Preferences prefs;
@@ -1803,31 +1848,98 @@ void wifiTask(void*) {
   }
 }
 
-// Reads one block from the mic as 16-bit mono into `out`. Returns the sample count;
-// `level` gets the loudness (RMS with the DC offset removed).
-size_t readBlock(int16_t* out, float& level) {
-  int32_t frame[2 * BLOCK];      // stereo frames of 32-bit samples
+// Reads one block from the mic hardware: 16-bit mono of both mics, and the loudness of the main
+// one (RMS with the DC offset removed). Only micTask calls this.
+void micReadRaw(MicBlock& m) {
+  static int32_t frame[2 * BLOCK];   // stereo frames of 32-bit samples
   size_t got = i2s.readBytes((char*)frame, sizeof(frame)) / sizeof(int32_t);
   size_t n = 0;
   int64_t sum = 0, sumSq = 0;
   for (size_t i = 0; i + 1 < got; i += 2) {
     int32_t s = constrain(frame[i + MIC_SLOT] >> GAIN_SHIFT, -32768, 32767);
     int32_t o = constrain(frame[i + 1 - MIC_SLOT] >> GAIN_SHIFT, -32768, 32767);
-    otherMic[n] = (int16_t)o;      // second mic: only used for the sound direction
-    out[n++] = (int16_t)s;
+    m.b[n] = (int16_t)o;           // second mic: only used for the sound direction
+    m.a[n++] = (int16_t)s;
     sum += s;
     sumSq += (int64_t)s * s;
   }
-  if (n == 0) { level = 0; return 0; }
+  m.n = n;
+  if (n == 0) { m.level = 0; return; }
   float mean = (float)sum / n;
   float var = (float)sumSq / n - mean * mean;
-  level = var > 0 ? sqrtf(var) : 0;
+  m.level = var > 0 ? sqrtf(var) : 0;
   if (levelShown) {              // for the level bars: faceTask takes the loudest block every 1/10 s
     portENTER_CRITICAL(&levelMux);
-    if (level > levelPeak) levelPeak = level;
+    if (m.level > levelPeak) levelPeak = m.level;
     portEXIT_CRITICAL(&levelMux);
   }
+}
+
+// Reads the mic all the time, also while Happy thinks and speaks, into the ring buffer. When the
+// buffer is full (nobody took anything for MIC_RING_SECONDS) the oldest block goes.
+void micTask(void*) {
+  static MicBlock m;
+  while (true) {
+    micReadRaw(m);
+    if (m.n == 0) { vTaskDelay(1); continue; }
+    portENTER_CRITICAL(&micMux);
+    if (micHead - micTail >= MIC_RING_BLOCKS) micTail++;
+    memcpy(&micRing[micHead % MIC_RING_BLOCKS], &m, sizeof(m));
+    micHead++;
+    portEXIT_CRITICAL(&micMux);
+    xSemaphoreGive(micReady);
+  }
+}
+
+uint32_t micNow() { return micHead; }                  // the number of the next block micTask adds
+uint32_t micBuffered() { return micHead - micTail; }   // blocks waiting to be read
+
+// Drops everything older than block `at` (never past what has arrived).
+void micSkipTo(uint32_t at) {
+  portENTER_CRITICAL(&micMux);
+  if ((int32_t)(at - micHead) > 0) at = micHead;
+  if ((int32_t)(at - micTail) > 0) micTail = at;
+  portEXIT_CRITICAL(&micMux);
+}
+
+// The loudness of block `i`, if it's still in the buffer.
+bool micLevelAt(uint32_t i, float& level) {
+  bool ok = false;
+  portENTER_CRITICAL(&micMux);
+  if ((int32_t)(i - micTail) >= 0 && (int32_t)(micHead - i) > 0) {
+    level = micRing[i % MIC_RING_BLOCKS].level;
+    ok = true;
+  }
+  portEXIT_CRITICAL(&micMux);
+  return ok;
+}
+
+// Takes the next block from the ring buffer (waits for it if there's none yet) as 16-bit mono
+// into `out`, and the second mic's into otherMic. Returns the sample count; `level` gets the loudness.
+size_t readBlock(int16_t* out, float& level) {
+  while (micHead == micTail) xSemaphoreTake(micReady, pdMS_TO_TICKS(50));
+  portENTER_CRITICAL(&micMux);
+  const MicBlock& m = micRing[micTail % MIC_RING_BLOCKS];
+  size_t n = m.n;
+  memcpy(out, m.a, n * sizeof(int16_t));
+  memcpy(otherMic, m.b, n * sizeof(int16_t));
+  level = m.level;
+  micTail++;
+  portEXIT_CRITICAL(&micMux);
   return n;
+}
+
+// Did someone start talking in what's waiting in the buffer (THINKING_START_MS of loud sound in a row)?
+bool speechInBuffer() {
+  const int need = max(1, THINKING_START_MS / BLOCK_MS);
+  const float threshold = levelStartAt();
+  int loud = 0;
+  float level;
+  for (uint32_t i = micTail; micLevelAt(i, level); i++) {
+    loud = level > threshold ? loud + 1 : 0;
+    if (loud >= need) return true;
+  }
+  return false;
 }
 
 // Measures the room's base noise from the mic level while Happy waits: the level that
@@ -1865,8 +1977,10 @@ void keepNoise(const int16_t* in, size_t got, float level) {
 }
 
 // Throw away `ms` of mic input (stale audio and Happy's own echo).
+// Everything already in the buffer goes, and then the next `ms` as it arrives.
 void flushMic(int ms) {
   float level;
+  micSkipTo(micNow());
   for (int t = 0; t < ms; t += BLOCK_MS) readBlock(block, level);
   dirN = 0;                      // don't glue old sound to the next measurement
 }
@@ -1887,7 +2001,8 @@ size_t recordWhileHeld() {
 
 // Waits until someone speaks, then records until they stop.
 // Returns the number of samples, or 0 if it was only a short noise or the BOOT button was pressed.
-size_t listenForSpeech() {
+// maxWaitBlocks >= 0: give up (return 0) if nobody has started talking after that many blocks.
+size_t listenForSpeech(int maxWaitBlocks = -1) {
   const int startBlocks = START_MS / BLOCK_MS;
   const int silenceBlocks = (int)(pauseNow * 1000) / BLOCK_MS;
   size_t head = 0, filled = 0;   // preroll ring buffer
@@ -1898,6 +2013,7 @@ size_t listenForSpeech() {
   // 1. wait for a few loud blocks in a row, measuring the room's base noise all the while
   while (true) {
     if (talkPressed()) return 0;
+    if (maxWaitBlocks >= 0 && maxWaitBlocks-- == 0) return 0;
     size_t got = readBlock(block, level);
     for (size_t i = 0; i < got; i++) {
       preroll[head] = block[i];
@@ -2045,28 +2161,167 @@ String urlDecode(const String& s) {
   return out;
 }
 
-void playReply(size_t bytes) {
+// Head pat (USE_TOUCH): the copper pad on GPIO 3, read by the ESP32-S3's touch sensor (same as
+// firmware/tests/touch_test). A touch reads at least TOUCH_TRIGGER x the untouched level.
+uint32_t touchBase = 0;          // the untouched level, measured at start-up, then followed slowly
+
+void touchInit() {
+  if (!USE_TOUCH) return;
+  uint64_t sum = 0;
+  for (int i = 0; i < 20; i++) { sum += touchRead(PIN_TOUCH); delay(20); }
+  touchBase = max((uint64_t)1, sum / 20);
+  Serial.printf("Head pat: untouched level %u (a touch reads above %.0f)\n", touchBase, touchBase * TOUCH_TRIGGER);
+}
+
+// True once the pad has read as touched twice in a row.
+bool headPatted() {
+  static int hits = 0;
+  uint32_t v = touchRead(PIN_TOUCH);
+  bool touched = v > touchBase * TOUCH_TRIGGER;
+  if (!touched) touchBase += ((int32_t)v - (int32_t)touchBase) / 32;   // follow slow drift (humidity, temperature)
+  hits = touched ? hits + 1 : 0;
+  return hits >= 2;
+}
+
+// Plays the answer in `reply`. Returns true if you interrupted it: then the buffer starts just
+// before your voice (or at the head pat), for listenForSpeech. Otherwise everything heard while
+// Happy spoke (its own echo) is thrown away, and ECHO_FLUSH_MS more.
+//
+// Three ways to interrupt:
+// 1. A head pat (USE_TOUCH): stops Happy at once.
+// 2. Talking in Happy's pauses (BARGE_IN): the server leaves a short pause after every sentence.
+//    When the speaker has been quiet for ~240 ms (its echo has died away) and the mic still hears
+//    a voice (above BARGE_FLOOR x the level that wakes Happy), Happy holds its speech for
+//    PAUSE_HOLD_MS and listens with the speaker quiet. Still talking -> it stops and listens to
+//    you; just a noise -> it goes on where it stopped.
+// 3. Talking louder than Happy's echo (BARGE_IN): only works if the speaker is far from the mics.
+//    The mic level is compared with how loud Happy played the last ~400 ms (the echo arrives a
+//    little later than the sound is written, through the amp's buffer and the air). echoGain = how
+//    loud the echo usually is for that, learned from the blocks that aren't your voice. Your voice
+//    = more than BARGE_MARGIN x the expected echo.
+bool playReply(size_t bytes) {
   int16_t frame[2 * 256];        // stereo out: same sample to left and right
   const int16_t* in = (const int16_t*)reply;
   size_t samples = bytes / 2;
   const int volume = (int)volumeNow;
-  for (size_t done = 0; done < samples;) {
-    size_t n = min((size_t)256, samples - done);
+  const int HIST = 25;           // ~400 ms of playback loudness, one value per 16 ms chunk
+  const int PAUSE_HIST = 15;     // ~240 ms: this long quiet = Happy is in a pause
+  float outHist[HIST] = {0};
+  int histI = 0;
+  uint32_t seen = micNow();      // the first mic block not checked yet
+  const int bargeBlocks = max(1, BARGE_MS / BLOCK_MS);
+  const int pauseStartBlocks = max(1, PAUSE_START_MS / BLOCK_MS);
+  int run = 0, miss = 0;         // 3. voice above the echo
+  uint32_t runStart = 0;
+  int pauseVoice = 0;            // 2. voice blocks in a row heard in a pause
+  uint32_t pauseStart = 0;
+  int holdLeft = 0, holdBlocks = 0, holdVoice = 0;   // 2. holding the speech to listen
+  bool holdArmed = true;         // false after a hold that was only a noise, until Happy speaks again
+  bool interrupted = false, patted = false;
+  int chunkNo = 0;
+  unsigned long lastShow = 0;
+  for (size_t done = 0; done < samples && !interrupted;) {
+    bool holding = holdLeft > 0;
+    size_t n = holding ? 256 : min((size_t)256, samples - done);
     int peak = 0;
-    for (size_t i = 0; i < n; i++) {
-      int16_t s = (int32_t)in[done + i] * volume / 100;
-      frame[2 * i] = frame[2 * i + 1] = s;
-      peak = max(peak, abs((int)in[done + i]));
+    float sumSq = 0;
+    if (holding) {
+      memset(frame, 0, sizeof(frame));                // silence keeps the amp's timing
+      holdLeft--;
+    } else {
+      for (size_t i = 0; i < n; i++) {
+        int16_t s = (int32_t)in[done + i] * volume / 100;
+        frame[2 * i] = frame[2 * i + 1] = s;
+        peak = max(peak, abs((int)in[done + i]));
+        sumSq += (float)s * s;
+      }
+      done += n;
     }
+    outHist[histI] = sqrtf(sumSq / n);
+    histI = (histI + 1) % HIST;
     // the server normalises speech to ~90% of full scale, so ~20000 is a fully open mouth
     float target = min(1.0f, peak / 20000.0f);
     mouthOpen = mouthOpen + (target - mouthOpen) * (target > mouthOpen ? 0.6f : 0.25f);
     amp.write((uint8_t*)frame, n * 4);
-    done += n;
+
+    if (USE_TOUCH && ++chunkNo % 3 == 0 && headPatted()) { interrupted = patted = true; break; }
+    if (!BARGE_IN) continue;
+    float out = 0, outRecent = 0;
+    for (int i = 0; i < HIST; i++) {
+      out = max(out, outHist[i]);
+      if (i < PAUSE_HIST) outRecent = max(outRecent, outHist[(histI + HIST - 1 - i) % HIST]);
+    }
+    if (outRecent >= PAUSE_OUT_LEVEL) holdArmed = true;
+    const float bargeFloor = levelStartAt() * BARGE_FLOOR;
+    float level;
+    while (micLevelAt(seen, level)) {
+      // 3. louder than the echo
+      float limit = max(bargeFloor, echoGain * out * BARGE_MARGIN);
+      bool voice = level > limit;
+      if (!voice && out > 300) {   // learn the echo (only while Happy is clearly playing something)
+        float r = level / out;     // up quickly, down slowly: echoGain stays near the loud end of the echo
+        echoGain += (r - echoGain) * (r > echoGain ? 0.05f : ECHO_LEARN_DOWN);
+      }
+      if (voice) {
+        if (run == 0) runStart = seen;
+        run++;
+        miss = 0;
+      } else if (run && ++miss > 3) {   // short dips (between syllables) don't end the run
+        run = miss = 0;
+      }
+      // 2. a voice in Happy's pause: hold and listen
+      bool loud = level > bargeFloor;
+      if (holding) {
+        holdBlocks++;
+        if (loud) holdVoice++;
+      } else if (holdArmed && outRecent < PAUSE_OUT_LEVEL) {
+        if (loud) {
+          if (pauseVoice++ == 0) pauseStart = seen;
+          if (pauseVoice >= pauseStartBlocks) {
+            holdLeft = PAUSE_HOLD_MS / BLOCK_MS;
+            holdBlocks = holdVoice = 0;
+            holding = true;
+            if (SHOW_BARGE) Serial.printf("Voice in a pause (mic %.0f, needs %.0f) - holding to listen.\n", level, bargeFloor);
+          }
+        } else {
+          pauseVoice = 0;
+        }
+      } else {
+        pauseVoice = 0;
+      }
+      if (SHOW_BARGE && millis() - lastShow > 500) {
+        Serial.printf("speaking: mic %5.0f   playing %5.0f   echo gain %.2f   needs %5.0f%s\n",
+                      level, out, echoGain, outRecent < PAUSE_OUT_LEVEL ? bargeFloor : limit,
+                      outRecent < PAUSE_OUT_LEVEL ? "   (pause)" : "");
+        lastShow = millis();
+      }
+      seen++;
+      if (run >= bargeBlocks) { interrupted = true; break; }
+    }
+    if (holding && holdLeft == 0) {   // the hold is over: was it you?
+      if (holdBlocks && holdVoice >= holdBlocks * PAUSE_VOICE_SHARE) {
+        interrupted = true;
+        runStart = pauseStart;
+      } else {
+        if (SHOW_BARGE) Serial.printf("Only a noise (%d of %d blocks loud) - going on.\n", holdVoice, holdBlocks);
+        holdArmed = false;
+        pauseVoice = 0;
+      }
+    }
   }
   mouthOpen = 0;
   memset(frame, 0, sizeof(frame));                  // a little silence so the amp doesn't pop
   for (int i = 0; i < 8; i++) amp.write((uint8_t*)frame, sizeof(frame));
+  if (interrupted) {
+    Serial.println(patted ? "Head pat - listening." : "Interrupted - listening.");
+    face = FACE_LISTEN;          // also stops the head moves (neckTask)
+    if (patted) micSkipTo(micNow());   // listen to what comes after the pat
+    else micSkipTo(runStart - 6);      // keep ~100 ms before your voice
+    dirN = 0;
+  } else {
+    flushMic(ECHO_FLUSH_MS);
+  }
+  return interrupted;
 }
 
 // A request to the PC failed with this HTTP code (negative = HTTPClient's own errors): puts the
@@ -2587,13 +2842,22 @@ bool talkToHappyLocked(size_t samples, bool needName) {
   }
   size_t got = downloadReply(http, len);
   http.end();
+  // Talking while Happy was thinking: let them finish first (the mic buffer has it all), then
+  // answer, and send what they said next (loop). The PC already got the recording, so pcm is free.
+  if (LISTEN_WHILE_THINKING && speechInBuffer()) {
+    Serial.println("You're talking - Happy waits until you're done.");
+    pendingSamples = listenForSpeech(micBuffered() + 10);
+    if (pendingSamples) Serial.printf("Heard %.1f s while thinking, sending it after the answer.\n",
+                                      pendingSamples / (float)SAMPLE_RATE);
+  }
   Serial.printf("Speaking %.1f s...\n", got / 2.0f / SAMPLE_RATE);
   if (USE_SERVOS && ANIMATE_NECK && head.length()) queueHeadMoves(head);   // turn while speaking
   face = FACE_SPEAK;
-  playReply(got);
+  bool interrupted = playReply(got);
   finishHeadMoves();
   settingsShown = showSettings;  // any other answer brings the face back
   face = restingFace();
+  if (interrupted) return true;  // you're talking: listen to you instead of looking
   if (look) lookAndTell();
   if (around) lookAround();
   return true;
@@ -2613,12 +2877,17 @@ void setup() {
   pcm = (int16_t*)ps_malloc((NOISE_CLIP + MAX_SAMPLES) * sizeof(int16_t));
   if (pcm) pcm += NOISE_CLIP;    // the noise clip is copied in front of the recording when sending
   reply = (uint8_t*)ps_malloc(MAX_REPLY_BYTES);
-  if (!pcm || !reply) { Serial.println("No PSRAM! Set Tools > PSRAM > OPI PSRAM."); while (true) delay(1000); }
+  micRing = (MicBlock*)ps_malloc(MIC_RING_BLOCKS * sizeof(MicBlock));
+  if (!pcm || !reply || !micRing) { Serial.println("No PSRAM! Set Tools > PSRAM > OPI PSRAM."); while (true) delay(1000); }
 
   i2s.setPins(PIN_SCK, PIN_WS, -1, PIN_SD);
   if (!i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
     Serial.println("Mic I2S init failed"); while (true) delay(1000);
   }
+  touchInit();                   // before the mic task: nobody touching the pad yet
+  micReady = xSemaphoreCreateBinary();
+  // same core as loop(), higher priority: it only wakes for a moment every 16 ms when a block is in
+  xTaskCreatePinnedToCore(micTask, "mic", 4096, nullptr, 3, nullptr, 1);
   amp.setPins(PIN_AMP_BCLK, PIN_AMP_LRC, PIN_AMP_DIN);
   if (!amp.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
     Serial.println("Amp I2S init failed"); while (true) delay(1000);
@@ -2638,7 +2907,10 @@ void loop() {
   size_t n = 0;
   bool needName = false;
 
-  if (talkPressed()) {                 // push-to-talk: no name needed
+  if (pendingSamples) {                // said while Happy was thinking: a follow-up, no name needed
+    n = pendingSamples;
+    pendingSamples = 0;
+  } else if (talkPressed()) {          // push-to-talk: no name needed
     Serial.println("Listening...");
     n = recordWhileHeld();
     while (talkPressed()) delay(10);   // wait for release
@@ -2655,5 +2927,6 @@ void loop() {
 
   Serial.printf("Recorded %.1f s, sending...\n", n / (float)SAMPLE_RATE);
   if (talkToHappy(n, needName)) lastAnswerAt = millis();
-  flushMic(ECHO_FLUSH_MS);       // drop audio from while we were busy, and Happy's own echo
+  // No flushMic here: what you said while Happy was thinking is still in the mic buffer, and
+  // playReply already dropped Happy's own echo (or kept your voice if you interrupted it).
 }

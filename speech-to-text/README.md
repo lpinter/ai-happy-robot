@@ -313,7 +313,7 @@ until it restarts. Press **RST** to try the router again.
 ## Step 9: Talk to Happy
 
 Just talk: say something like "Hello Happy, what's your favorite color?" Happy starts recording
-when it hears speech and stops after a short pause (0.8 s). It only answers when Whisper hears
+when it hears speech and stops after a short pause (1.2 s). It only answers when Whisper hears
 its name, so ordinary talk in the room is transcribed but ignored:
 ```
 Listening...
@@ -321,7 +321,22 @@ Recorded 1.9 s, sending...
 You:   Can you pass me the salt?
 (not talking to Happy - say "Happy" to wake it)
 ```
-For 8 seconds after an answer you can reply without saying "Happy" again, so a conversation flows.
+For 30 seconds after an answer you can reply without saying "Happy" again, so a conversation flows.
+
+Happy keeps listening while it thinks and speaks:
+
+- **Talking while Happy thinks:** nothing gets lost. When the answer arrives, Happy waits until
+  you've finished, gives its answer, and then answers what you just said (`You're talking - Happy
+  waits until you're done.` in the Serial Monitor).
+- **Interrupting:** start talking while Happy speaks and keep talking. At the end of its current
+  sentence it stops and listens to you (`Interrupted - listening.`). While Happy is speaking, its
+  own voice reaches the mics far louder than yours, so it can't hear you then. But the server
+  leaves a short pause after every sentence, and in that pause it can. When it hears a voice there,
+  it holds its speech for 0.4 s and listens: still talking means it stops, just a noise means it
+  goes on. Set `SHOW_BARGE = true` to see the levels while Happy speaks, or `BARGE_IN = false` to
+  turn interrupting off.
+- **Head pat:** with the copper touch pad connected (GPIO 3, see `touch_test`) and
+  `USE_TOUCH = true`, a pat on the head stops Happy at once and it listens (`Head pat - listening.`).
 
 Holding the **BOOT** button still works as push-to-talk (hold, talk, let go), and then the name
 isn't needed.
@@ -421,7 +436,7 @@ Microphone settings you can adjust in the sketch:
 | `QUIET_ROOM_NOISE` | `100` | The room counts as quiet while its base noise is below this. Set `SHOW_LEVELS = true` and read `noise` in a room you call quiet and one you call noisy, then pick a value between them. Each recording prints `quiet room, up to 20 s` or `noisy room, up to 10 s` |
 | `HANDS_FREE` | `true` | You want the BOOT button only (`false`) |
 | `MIN_LEVEL` | `300` | Happy starts recording on background noise (raise it) or misses quiet speech (lower it). Set `SHOW_LEVELS = true` to see the levels in the Serial Monitor |
-| `SILENCE_MS` | `800` | Happy cuts you off mid-sentence (raise it) or waits too long after you stop (lower it). After this much quiet the recording goes to the PC straight away |
+| `SILENCE_MS` | `1200` | Happy cuts you off mid-sentence (raise it) or waits too long after you stop (lower it). After this much quiet the recording goes to the PC straight away |
 | `END_FACTOR` | `2.0` | While waiting for "Happy", the sketch measures the room's base noise. A recording ends when your voice sinks back to this many times that level. Raise it (e.g. `3.0`) if the recording runs to its time limit although you stopped; lower it (e.g. `1.5`) if quiet word endings get cut |
 | `END_MIN_LEVEL` | `200` | The recording ends below this loudness even if 2× the base noise is lower (quiet rooms). Raise it (e.g. `250`) if quiet-room recordings still run to `MAX_SECONDS_QUIET`; lower it (e.g. `120`) if quiet word endings get cut. Keep it below `MIN_LEVEL` |
 | `NOISY_END_FACTOR` | `1.2` | Noisy rooms only. While waiting, the sketch also measures how loud the noise's own loud moments get (the level that `NOISE_PEAK_PERCENTILE`, `0.9`, of the waiting time was quieter than). The recording ends when you sink below this many times that level, but never above half your own loudness (`NOISY_END_MAX`, `0.5`). Raise it (e.g. `1.5`) if noisy-room recordings still run to `MAX_SECONDS_NOISY`; lower it (e.g. `1.0`) if you get cut off there |
@@ -433,7 +448,15 @@ Microphone settings you can adjust in the sketch:
 | `NOISE_CLIP_MS` | `500` | How much pure room noise goes to the PC with every recording, for its noise filter (`0` = none; the PC then uses the quietest moments of the recording) |
 | `SILENCE_DROP` | `0` | Off by default. Set it to e.g. `0.1` if the room gets louder while you speak (a fan switches on) and the recording runs on: quiet then also counts as falling below this share of how loud you were speaking |
 | `VOICE_RESET_MS` | `50` | Clicks or bumps keep the recording going (raise it) |
-| `FOLLOW_UP_MS` | `8000` | Happy keeps answering things not meant for it (`0` = always need the name) |
+| `FOLLOW_UP_MS` | `30000` | Happy keeps answering things not meant for it (`0` = always need the name) |
+| `LISTEN_WHILE_THINKING` | `true` | What you say while Happy thinks is kept and answered after its reply. `false` = it's ignored. `THINKING_START_MS` (`200`) is how long you must talk for it to count |
+| `BARGE_IN` | `true` | Talking while Happy speaks interrupts it. `false` = Happy always finishes |
+| `BARGE_MARGIN` | `2.5` | How much louder than Happy's own echo your voice must be to interrupt. Happy stops by itself mid-answer (raise it) or is hard to interrupt (lower it). `BARGE_MS` (`250`) is how long you must talk |
+| `PAUSE_HOLD_MS` | `400` | How long Happy holds its speech to listen when it hears a voice in a pause. If at least `PAUSE_VOICE_SHARE` (`0.35`) of that time was loud, it stops; otherwise it goes on. Happy stops on room noise (raise the share, e.g. `0.5`) or doesn't stop for you (lower it, e.g. `0.25`) |
+| `BARGE_FLOOR` | `1.0` | How loud your voice must be in Happy's pauses, as a multiple of the level that wakes Happy (`wake_level`) |
+| `USE_TOUCH` | `false` | Set `true` once the copper head-pat pad is connected to `PIN_TOUCH` (`3`): a pat stops Happy at once. `TOUCH_TRIGGER` (`1.3`) as in `touch_test` |
+| `ECHO_GAIN_START` | `6.0` | Happy learns how loud its own echo is while it speaks. It starts from this deliberately high guess, so right after start-up only a loud voice interrupts, and it gets more sensitive over its first ~5 s of speaking (`ECHO_LEARN_DOWN`, `0.005`; higher = sensitive sooner). Still interrupts itself right after start-up? Raise it |
+| `MIC_RING_SECONDS` | `12` | How much mic input is kept while Happy is busy |
 
 Happy answers to its name. To add more names (or answer everything it hears), set `wake_words` in
 `robots/happy/robot.json` (Step 12.3).
@@ -476,8 +499,8 @@ before it speaks. So "Is this quieter?" already plays at the new volume.
 | Setting | Default | Range | What it changes |
 |---------|---------|-------|-----------------|
 | `volume` | `70` | 0–100 | How loud Happy speaks, in % (`VOLUME`) |
-| `pause` | `3` | 0.3–5 | Seconds of quiet that end a recording (`SILENCE_MS`) |
-| `follow_up` | `8` | 0–30 | Seconds after an answer when you can reply without saying "Happy" (`FOLLOW_UP_MS`) |
+| `pause` | `1.2` | 0.3–5 | Seconds of quiet that end a recording (`SILENCE_MS`) |
+| `follow_up` | `30` | 0–60 | Seconds after an answer when you can reply without saying "Happy" (`FOLLOW_UP_MS`) |
 | `wake_level` | `300` | 250–3000 | How loud a sound must be to start a recording (`MIN_LEVEL`). Higher = less sensitive |
 
 How Happy nods and sways while speaking, how fast the head moves and whether it turns toward

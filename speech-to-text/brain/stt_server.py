@@ -789,6 +789,10 @@ def tts_pipeline(voice: str):
     return tts[lang]
 
 
+SENTENCE_SPLIT = r"(?<=[.!?])\s+|\n+"   # Kokoro speaks each sentence separately...
+SENTENCE_GAP_S = 0.35                      # ...with this much silence between them
+
+
 def speak(text: str, rate: int = SAMPLE_RATE, voice: str = None, speed: float = None) -> np.ndarray:
     """Turn text into speech. Returns float audio at `rate` Hz, normalised to ~90% volume."""
     if not text or tts is None:
@@ -796,17 +800,21 @@ def speak(text: str, rate: int = SAMPLE_RATE, voice: str = None, speed: float = 
     voice = voice or args.voice
     with tts_lock:
         try:
-            parts = [a.numpy() for _, _, a in tts_pipeline(voice)(text, voice=voice, speed=speed or args.speed)]
+            parts = [a.numpy() for _, _, a in tts_pipeline(voice)(text, voice=voice, speed=speed or args.speed,
+                                                                  split_pattern=SENTENCE_SPLIT)]
         except Exception as e:
             if voice == args.voice:
                 raise
             # e.g. a voice in robot.json that isn't downloaded and there's no internet: speak anyway
             print(f"  voice '{voice}' failed ({type(e).__name__}: {e}); using '{args.voice}'")
             parts = [a.numpy() for _, _, a in tts_pipeline(args.voice)(text, voice=args.voice,
-                                                                       speed=speed or args.speed)]
+                                                                       speed=speed or args.speed,
+                                                                       split_pattern=SENTENCE_SPLIT)]
     if not parts:
         return np.zeros(0, dtype=np.float32)
-    audio = np.concatenate(parts).astype(np.float32)
+    # a clear pause after every sentence: natural, and the robot listens in it (you can interrupt Happy)
+    gap = np.zeros(int(SENTENCE_GAP_S * TTS_RATE), dtype=np.float32)
+    audio = np.concatenate([x for p in parts for x in (p, gap)][:-1]).astype(np.float32)
     peak = float(np.max(np.abs(audio)))
     if peak > 0:
         audio *= 0.9 / peak
