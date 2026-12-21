@@ -2654,7 +2654,7 @@ bool sendToSee(const uint8_t* body, size_t bodyLen, const String& photos, void (
 
 // Looking with the camera ("what do you see?" and "look around"): the head tilts up this much for
 // the photos, then goes level again.
-const float LOOK_UP = 20;        // degrees (20 is the most NECK_RANGE[1] and SERVO_MAX[1] allow; 0 = look level)
+const float LOOK_UP = 15;        // degrees (0 = look level; NECK_RANGE[1] and SERVO_MAX[1] cap it at 50)
 
 // Moves the head to pan (+ = Happy's left) and nod (+ = up), in degrees from home, and waits until
 // it's there (at most 4 s). The head moves even though Happy isn't thinking or speaking, until
