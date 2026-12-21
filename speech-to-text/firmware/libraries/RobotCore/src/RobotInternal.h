@@ -36,6 +36,7 @@ extern size_t dirN;
 extern int dirCount;
 extern float dirLast;
 extern unsigned long dirAt;
+extern unsigned long gazeAt;
 void trackSound(const int16_t* mic, size_t got, bool loud);
 
 // RobotListen.cpp

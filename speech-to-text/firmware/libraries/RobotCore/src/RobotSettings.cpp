@@ -16,7 +16,7 @@ volatile float volumeNow, pauseNow, followUpNow, wakeLevelNow;
 // volume and wake_level: this robot's own defaults (RobotConfig) come in loadSettings
 Setting SETTINGS[] = {
   {"volume",     "volume",     &volumeNow,    70,                     0,                  100,  false},  // %
-  {"pause",      "pause - s wait fr you",      &pauseNow,     SILENCE_MS / 1000.0f,   0.3f,               5,    false},  // s of quiet that end a recording
+  {"pause",      "pause - s wait fr you",      &pauseNow,     SILENCE_MS / 1000.0f,   0.3f,               3,    false},  // s of quiet that end a recording: the robot answers this much later
   {"follow_up",  "follow up - s no wake",  &followUpNow,  FOLLOW_UP_MS / 1000.0f, 0,                  60,   false},  // s to reply without the name
   {"wake_level", "wake level - mic sens", &wakeLevelNow, 300,                    END_MIN_LEVEL + 50, 1500, false},  // loudness that starts a recording
 };
@@ -35,15 +35,17 @@ void loadSettings() {
   String list;
   char buf[48];
   for (const Setting& s : SETTINGS) {
-    bool saved = prefsOk && prefs.isKey(s.name);
-    *s.value = saved ? constrain(prefs.getFloat(s.name, s.def), s.lo, s.hi) : s.def;
+    // a saved value outside the range (the range was made smaller since) doesn't count: use the default
+    float v = prefsOk && prefs.isKey(s.name) ? prefs.getFloat(s.name, s.def) : NAN;
+    bool saved = v >= s.lo && v <= s.hi;   // false for NAN
+    *s.value = saved ? v : s.def;
     snprintf(buf, sizeof(buf), "  %s %g%s", s.name, (double)*s.value, saved ? "*" : "");
     list += buf;
   }
   Serial.printf("Settings (* = changed by voice):%s\n", list.c_str());
 }
 
-// "volume=70/0-100,pause=3/0.3-5,...": the current values and ranges, for the server.
+// "volume=70/0-100,pause=1.2/0.3-3,...": the current values and ranges, for the server.
 String settingsHeader() {
   String h;
   char buf[64];

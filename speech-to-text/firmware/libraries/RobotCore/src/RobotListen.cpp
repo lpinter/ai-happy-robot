@@ -154,6 +154,10 @@ size_t listenForSpeech(int maxWaitBlocks) {
   if (speakerKnown) {                   // the robot turns toward the speaker, not the last voice it heard
     gazeAngle = fabsf(speakerAngle) < DEAD_ZONE_DEG ? 0 : speakerAngle;
     gazeUntil = millis() + GAZE_HOLD_MS;
+  } else if (gazeAt != 0 && (long)(gazeAt - (speechStartAt - START_MS - 200)) >= 0) {
+    // heard where you are during this recording: still know it now. The silence that ends a recording
+    // (the setting "pause") plus a quiet end of your sentence can be longer than GAZE_HOLD_MS.
+    gazeUntil = millis() + GAZE_HOLD_MS;
   }
   if (quiet >= silenceBlocks) Serial.printf("Silence after %.1f s - sending.\n", (millis() - speechStartAt) / 1000.0f);
   else Serial.printf("Hit the %d s limit - sending.\n", maxSeconds);

@@ -21,7 +21,7 @@ Endpoints:
                 right and POST them to /see together)
                 request header X-Robot-Wake: 1 -> only answer if the text contains a wake word
                 (hands-free mode); otherwise the response is empty with X-Robot-Ignored: 1
-                request header X-Robot-Settings: "volume=70/0-100,pause=3/0.3-5,..." -> the robot's
+                request header X-Robot-Settings: "volume=70/0-100,pause=1.2/0.3-3,..." -> the robot's
                 current settings and their ranges
                 request header X-Robot-Name: "furby" -> which robot is talking (none = happy)
                 request header X-Robot-Body: "display,head,camera" -> what its body can do (see "Bodies")
@@ -30,9 +30,11 @@ Endpoints:
                 Gemma looks at the photo and answers the question that asked for it.
                 Several photos ("look around"): the JPEGs one after the other, with request header
                 X-Robot-Photos: "left=31234,ahead=29876,right=33012" (where each was taken, its bytes)
-  POST /face  JPEG photo in -> is there a face too close to the top or bottom edge? X-Robot-Face: "none"
+  POST /face  JPEG photo in -> is there a face too close to an edge? X-Robot-Face: "none"
                 (no face), "ok" (it's fine) or how far the face is from the middle, as a part of the
-                photo's height, e.g. "-0.42" (+ = above the middle). The same as JSON in the body.
+                photo's height, e.g. "-0.42" (+ = above the middle); and a second number, how far it is
+                to the side: "+0.60,-0.55" (part of the photo's width, + = to the left). No face found: Gemma says if a head is cut off, and as a last resort the
+                shoulders tell where the head must be (faces.py). The same as JSON in the body.
                 "what do you see" and "look around" ask this for every photo, move the head and
                 take the photo again
   POST /stt   audio in -> JSON {"text": ..., "reply": ...}  (no speech, handy for debugging)
@@ -87,14 +89,14 @@ a list of the commands it reacts to, or brings the face back. "Happy, clear scre
 (clear) hides everything the display shows (help page, heard text, settings list, signal and level
 bars, the settings-change notice) and brings the face back.
 "Happy, what do you see?" (or "what can you see", "look at this"): the answer is "Let me look." with
-X-Robot-Show: see; the robot turns its camera on, takes one photo (again, if a face is at its top or
-bottom edge: see /face), turns it off again and POSTs the photo to /see. Gemma (it must be a model that takes images) looks at it and the robot speaks what it
+X-Robot-Show: see; the robot turns its camera on, takes one photo (again, if a face is at its edge:
+see /face), turns it off again and POSTs the photo to /see. Gemma (it must be a model that takes images) looks at it and the robot speaks what it
 sees. The last photo is kept as last_photo.jpg next to the recordings.
 "Happy, look around and tell me where you are" (or "where are you", "what's around you"): the answer
 is "Let me look around." with X-Robot-Show: look_around; the robot turns its head left, straight
 ahead and right, takes a photo at each and POSTs all three to /see. Gemma says where the robot is. If
-someone's face is at the top or bottom edge of a photo, or partly outside it (POST /face), the robot
-first moves its head up or down to bring the face to the middle and takes that photo again. They
+someone's face is at an edge of a photo, or partly outside it (POST /face), the robot first moves its
+head up, down, left or right to bring the face to the middle and takes that photo again. They
 are kept as last_photo_left.jpg, last_photo_ahead.jpg and last_photo_right.jpg.
 
 Audio in (/talk and /stt):
@@ -461,10 +463,12 @@ LOOK_FAILED = "Sorry, I can't see right now."
 # When faces.py finds no face in a photo: with only the hair or the chin in the photo there's no face to
 # find, but Gemma can tell that someone's head is cut off, and at which edge.
 CUT_OFF_QUESTION = (
-    "Is a real person's head cut off by the top or bottom edge of this picture, so that their face is only "
-    "partly visible or just out of view? Answer with one word: \"top\" if the head is cut off at the top edge "
-    "(you see the chin, neck or body below it), \"bottom\" if it is cut off at the bottom edge (you see only "
-    "hair or forehead), or \"no\" (no person, or the whole face is visible).")
+    "Is a real person's head cut off by an edge of this picture, so that their face is only partly visible or "
+    "just out of view? If so, which edge cuts it off? Answer with one word: \"left\" or \"right\" if one side "
+    "of the face is missing at that side of the picture (you see one eye, one cheek or one ear next to the "
+    "edge), \"top\" if the face is above the picture (you see the chin, neck or body below the top edge), "
+    "\"bottom\" if the face is below the picture (you see only hair or forehead above the bottom edge), or "
+    "\"no\" (no person, or the whole face is visible).")
 CUT_OFF_OFFSET = 0.55    # where the face's middle is then, about: just outside that edge (the edge = 0.5)
 CUT_OFF_TIMEOUT_S = 8    # the robot is waiting with its head turned (it gives up after 10 s)
 
@@ -932,9 +936,9 @@ def ask_llm(robot: Robot, text: str, settings: dict = None, photos: list = None)
     return result
 
 
-def cut_off_head(jpeg: bytes) -> float:
-    """Asks Gemma if someone's head is cut off at the top or bottom edge of the photo (about 1 s).
-    Returns CUT_OFF_OFFSET (top), -CUT_OFF_OFFSET (bottom) or 0 (no, or Gemma can't tell)."""
+def cut_off_head(jpeg: bytes) -> tuple:
+    """Asks Gemma if someone's head is cut off at an edge of the photo (about 1 s). Returns
+    (up, left) like faces.offsets: CUT_OFF_OFFSET towards that edge, (0, 0) = no, or Gemma can't tell."""
     payload = {
         "model": args.lm_model,
         "messages": [{"role": "user", "content": [
@@ -953,8 +957,10 @@ def cut_off_head(jpeg: bytes) -> float:
             answer = (json.load(r)["choices"][0]["message"].get("content") or "").lower()
     except (OSError, ValueError, LookupError) as e:   # the photo is used as it is
         print(f"  (Gemma can't check the photo for a cut-off head: {e})")
-        return 0.0
-    return CUT_OFF_OFFSET if "top" in answer else -CUT_OFF_OFFSET if "bottom" in answer else 0.0
+        return 0.0, 0.0
+    d = CUT_OFF_OFFSET
+    return {"top": (d, 0.0), "bottom": (-d, 0.0), "left": (0.0, d), "right": (0.0, -d)}.get(
+        answer.strip(' \n".'), (0.0, 0.0))
 
 
 # ---------------------------------------------------------------- text-to-speech (Kokoro)
@@ -1273,8 +1279,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_speech(robot, result, result.get("reply") or LOOK_FAILED)
 
     def _face(self):
-        """One photo of "what do you see?" or "look around": is there a face too close to the top or bottom edge, and how
-        far is it from the middle? The robot then moves its head and takes the photo again."""
+        """One photo of "what do you see?" or "look around": is there a face too close to an
+        edge (or a body with its head outside the photo), and how far is it from the middle? The robot then moves its head and takes the photo again."""
         robot = self._robot()
         if robot is None:
             return
@@ -1282,21 +1288,32 @@ class Handler(BaseHTTPRequestHandler):
         if jpeg[:2] != b"\xff\xd8":
             return self._send_json(400, {"error": "send a JPEG photo (Content-Type: image/jpeg)"})
         t0 = time.time()
-        face = None
+        face, left = None, 0.0
         try:
             face = faces.find_face(jpeg)
         except Exception as e:   # e.g. OpenCV isn't installed: Gemma can still see a cut-off head
             print(f"  (face detector failed: {type(e).__name__}: {e})")
         if face:
-            off, by = faces.offset(*face), "YuNet"
+            (off, left), by = faces.offsets(*face), "YuNet"
         else:
-            off, by = 0.0 if args.no_llm else cut_off_head(jpeg), "Gemma"
-        answer = f"{off:+.2f}" if off else "ok" if face else "none"
+            (off, left), by = (0.0, 0.0) if args.no_llm else cut_off_head(jpeg), "Gemma"
+            if off >= 0 and not left:   # the last resort: only a body? Its shoulders tell where the head must be
+                try:
+                    head = faces.find_head(jpeg)
+                except Exception as e:   # e.g. ONNX Runtime or the model file is missing
+                    print(f"  (body detector failed: {type(e).__name__}: {e})")
+                    head = None
+                up, side = faces.offsets(*head) if head else (0.0, 0.0)
+                # Gemma only knows "it's above": the shoulders tell how far. If they disagree, Gemma wins.
+                if head and (up > 0 or not off):
+                    off, left, by, face = up, side, "the shoulders", head
+        answer = (f"{off:+.2f}" + (f",{left:+.2f}" if left else "")) if off or left else "ok" if face else "none"
         print(f"[{robot.name}] face   : {answer}"
-              + (f" ({'above' if off > 0 else 'below'} the middle, found by {by})" if off else "")
+              + (f" (found by {by}; + = above the middle, 2nd number + = to the left)" if off or left else "")
               + f" in {time.time() - t0:.2f}s")
         body = json.dumps({"face": answer, "top": face and round(face[0], 2),
-                           "bottom": face and round(face[1], 2)}).encode("utf-8")
+                           "bottom": face and round(face[1], 2), "left": face and round(face[2], 2),
+                           "right": face and round(face[3], 2)}).encode("utf-8")
         self._send(200, body, "application/json; charset=utf-8", {"X-Robot-Face": answer})
 
     def _chat(self):

@@ -154,6 +154,7 @@ bool talkToRobotLocked(size_t samples, bool needName) {
   // and start turning toward it right away, while the robot thinks (if it can turn its head)
   bool heardSide = robotConfig.twoMics && (long)(gazeUntil - millis()) > 0;
   float voicePan = gazeAngle;
+  if (robotConfig.twoMics && !heardSide) Serial.println("Couldn't tell where the voice came from: not turning.");
   // Waiting for "Happy": turn only once the PC says the words were for Happy, so room sounds
   // that start a recording don't make the head turn there and back. A follow-up is always
   // answered: turn right away, while the robot thinks.

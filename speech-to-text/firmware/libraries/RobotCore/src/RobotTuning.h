@@ -108,10 +108,12 @@ const float  LOOK_AROUND_PAN = 70;          // degrees to each side. The camera 
 const int    LOOK_AROUND_DROP_FIRST = 5;    // no preview or waiting before these photos, only frames thrown
 const int    LOOK_AROUND_DROP = 2;          // away: 1st photo = the exposure settles after turning the camera
                                             // on, the others = frames from before the head stopped
-// "What do you see?" and "look around" take their photos with the head level. A face at the top or bottom
-// edge of a photo, or partly outside it, is brought to the middle: the PC finds it (/face), the head moves up or down and the photo is taken again.
+// "What do you see?" and "look around" take their photos with the head level. A face at an edge
+// of a photo, or partly outside it, is brought to the middle: the PC finds it (/face), the head moves up, down, left or right and the photo
+// is taken again. With only a body in the photo the PC works out where its head must be.
 const int    LOOK_FACE_MOVES = 2;           // at most this many times per photo (0 = never). The 2nd one corrects
                                             // the 1st: how far a half-visible face is off is a rough guess
-const float  CAMERA_FOV_V = 58;             // degrees the camera sees from top to bottom (~73 wide, 4:3)
+const float  CAMERA_FOV_V = 58;             // degrees the camera sees from top to bottom...
+const float  CAMERA_FOV_H = 73;             // ...and from left to right (4:3)
 const int    FACE_TIMEOUT_MS = 10000;       // the PC doesn't answer in time: keep the photos as they are
 const size_t PHOTO_BUF_MAX = 600 * 1024;    // room for the three JPEGs (PSRAM; ~30-80 KB each)

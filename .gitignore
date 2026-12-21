@@ -11,3 +11,4 @@ happy_key.txt
 build/
 speech-to-text/robots/*/documents/
 speech-to-text/robots/*/documents_index.*
+speech-to-text/brain/pose_*.onnx

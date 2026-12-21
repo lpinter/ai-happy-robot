@@ -14,6 +14,7 @@ const int MAX_LAG_LIMIT = 32;          // room for mics up to ~0.65 m apart
 // turned: + = the robot's left, - = its right (degrees).
 volatile float gazeAngle = 0;          // where the last sound came from
 volatile unsigned long gazeUntil = 0;  // millis() until which the eyes look at gazeAngle
+unsigned long gazeAt = 0;              // when gazeAngle was measured (0 = never)
 int16_t dirL[DIR_WINDOW], dirR[DIR_WINDOW];   // loud sound collected from both mics
 size_t dirN = 0;
 int dirCount = 0;                      // how many directions have been measured so far
@@ -74,7 +75,8 @@ void measureDirection() {
   dirLast = a + (robotConfig.micsOnHead ? robotBody->headPan() : 0);     // for listenForSpeech: who is talking?
   if (fabsf(a) < DEAD_ZONE_DEG) a = 0;
   gazeAngle = a + (robotConfig.micsOnHead ? robotBody->headPan() : 0);   // from the head's angle to the home angle
-  gazeUntil = millis() + GAZE_HOLD_MS;
+  gazeAt = millis();
+  gazeUntil = gazeAt + GAZE_HOLD_MS;
 }
 
 // Feed every mic block here. `mic` is the block from MIC_SLOT, otherMic holds the second mic.

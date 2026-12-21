@@ -135,6 +135,16 @@ if ((Test-Path $kokoroCache) -and $missing.Count -eq 0) {
 }
 # -u = unbuffered, so lines appear in the log immediately.
 # cmd does the redirection so the log stays plain UTF-8 (PowerShell 5.1 would write UTF-16).
-cmd /c "`"$python`" -u stt_server.py --model $WhisperModel --language $Language --port $Port --save-dir `"$logDir`" >> `"$log`" 2>&1"
-Say "stt_server.py exited with code $LASTEXITCODE"
-exit $LASTEXITCODE
+# Smart App Control sometimes blocks a Python package's DLL that it allows a moment later (it looks up
+# each file's reputation online). Only then: wait and try again, a few times.
+$maxTries = 5
+for ($try = 1; ; $try++) {
+    $before = @(Get-Content $log).Count   # only look at what this try adds to the log
+    cmd /c "`"$python`" -u stt_server.py --model $WhisperModel --language $Language --port $Port --save-dir `"$logDir`" >> `"$log`" 2>&1"
+    $code = $LASTEXITCODE
+    Say "stt_server.py exited with code $code"
+    $blocked = Get-Content $log | Select-Object -Skip $before | Select-String -SimpleMatch "Application Control policy has blocked" -Quiet
+    if ($code -eq 0 -or -not $blocked -or $try -ge $maxTries) { exit $code }
+    Say "Windows Smart App Control blocked a file. Trying again in 20 seconds (try $($try + 1) of $maxTries)"
+    Start-Sleep -Seconds 20
+}

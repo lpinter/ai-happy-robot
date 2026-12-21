@@ -177,9 +177,16 @@ bool sendToSee(const uint8_t* body, size_t bodyLen, const String& photos, void (
   return true;
 }
 
-// Asks the PC (/face) if there's a face in this photo that's too close to the top or bottom edge.
-enum FaceCheck { FACE_FAILED, FACE_NONE, FACE_OK, FACE_OFF };   // FACE_OFF = too close: look `degrees` higher (+)
-static FaceCheck checkFace(const uint8_t* jpeg, size_t len, float& degrees) {
+// How far the camera must turn to have something in the middle of the photo that is now `part` of the photo's
+// height (or width) away from it. fov = what the camera sees in that direction, in degrees.
+static float photoAngle(float part, float fov) {
+  return atanf(part * 2 * tanf(radians(fov / 2))) * RAD_TO_DEG;
+}
+
+// Asks the PC (/face) if there's a face in this photo that's too close to an edge, or a body
+// with its head outside the photo.
+enum FaceCheck { FACE_FAILED, FACE_NONE, FACE_OK, FACE_OFF };   // FACE_OFF = look `up` degrees higher (+) and `left` degrees to the left (+)
+static FaceCheck checkFace(const uint8_t* jpeg, size_t len, float& up, float& left) {
   NetworkClientSecure tls;
   HTTPClient http;
   beginRequest(tls, http, pcUrl("/face"), "image/jpeg");
@@ -195,8 +202,11 @@ static FaceCheck checkFace(const uint8_t* jpeg, size_t len, float& degrees) {
   }
   if (face == "none") return FACE_NONE;
   if (face == "ok") return FACE_OK;
-  // how far the face is from the middle, as a part of the photo's height -> the angle to it
-  degrees = atanf(face.toFloat() * 2 * tanf(radians(CAMERA_FOV_V / 2))) * RAD_TO_DEG;
+  // "+0.60" or "+0.60,-0.55": how far the face is above the middle and to the left of it, as parts of the
+  // photo's height and width
+  int comma = face.indexOf(',');
+  up = photoAngle(face.toFloat(), CAMERA_FOV_V);
+  left = comma < 0 ? 0 : photoAngle(face.substring(comma + 1).toFloat(), CAMERA_FOV_H);
   return FACE_OFF;
 }
 
@@ -217,21 +227,21 @@ static size_t keepPhoto(camera_fb_t* fb, size_t at) {
 }
 
 // The photo at photoBuf + at (len bytes) was taken with the head level, turned to pan. If someone's face
-// is at its top or bottom edge, moves the head up or down to bring the face to the middle and takes the
-// photo again, in the same place. Returns the photo's length. name, percent = for the log and the bar
+// is at an edge, or outside the photo with the body in it, moves the head up, down, left or right to bring the face to the middle and takes the photo again, in the same place. Returns the photo's length. name, percent = for the log and the bar
 // under the photo. checkFaces: false = don't check; set to false if the PC can't check.
 static size_t centerFace(const char* name, float pan, size_t at, size_t len, int percent, bool& checkFaces) {
   if (!checkFaces) return len;
-  float nod = 0, off = 0;
-  FaceCheck face = checkFace(photoBuf + at, len, off);
+  float nod = 0, up = 0, left = 0;
+  FaceCheck face = checkFace(photoBuf + at, len, up, left);
   for (int move = 0; face == FACE_OFF && move < LOOK_FACE_MOVES; move++) {
-    nod += off;
-    Serial.printf("Camera: %s, face near the edge, looking %.0f deg %s\n", name, fabsf(off), off > 0 ? "up" : "down");
+    nod += up;
+    pan += left;
+    Serial.printf("Camera: %s, face near the edge or outside, moving %+.0f deg up, %+.0f deg left\n", name, up, left);
     robotBody->lookAt(pan, nod);
     camera_fb_t* fb = snapNow(LOOK_AROUND_DROP, percent);
     if (!fb) break;                      // keep the photo from before
     // checked before it replaces the photo from before: if the face is gone, that one was better
-    face = checkFace(fb->buf, fb->len, off);
+    face = checkFace(fb->buf, fb->len, up, left);
     if (face == FACE_NONE) {
       Serial.printf("Camera: %s, lost the face, keeping the photo from before\n", name);
       esp_camera_fb_return(fb);
@@ -244,8 +254,8 @@ static size_t centerFace(const char* name, float pan, size_t at, size_t len, int
   return len;
 }
 
-// After "Let me look.": takes a photo with the head level (again, if a face is at its top or bottom
-// edge: see centerFace) and sends it to /see: the robot says what it sees. Returns true if it answered.
+// After "Let me look.": takes a photo with the head level (again, if a face is at its edge:
+// see centerFace) and sends it to /see: the robot says what it sees. Returns true if it answered.
 bool lookAndTell() {
   if (!robotConfig.useCamera) return cameraProblem(false);
   if (!photoAlloc()) return cameraProblem(true);
@@ -275,7 +285,7 @@ bool lookAndTell() {
 
 // "Happy, look around": the head turns left, straight ahead and right with the camera on, one
 // photo at each, with the head level. The camera is in the head, so each photo shows that direction.
-// If someone's face is at the top or bottom edge, the head moves up or down and takes that photo again.
+// If someone's face is at an edge, the head moves there and takes that photo again.
 
 // After "Let me look around.": takes the photos, turns back and sends them all to /see: the robot says
 // where it is. A robot that can't turn its head takes one photo straight ahead. Returns true if it answered.
@@ -299,7 +309,7 @@ bool lookAround() {
   String photos;                 // "left=31234,ahead=29876,right=33012"
   for (int i = 0; i < count; i++) {
     const Spot& s = canTurn ? spots[i] : spots[1];
-    if (canTurn) robotBody->lookAt(s.pan, 0);   // level; only a face near the edge moves it up or down
+    if (canTurn) robotBody->lookAt(s.pan, 0);   // level; only a face near an edge moves it from here
     int percent = (i + 1) * 100 / count;
     camera_fb_t* fb = snapNow(i == 0 ? LOOK_AROUND_DROP_FIRST : LOOK_AROUND_DROP, percent);
     if (!fb) break;
