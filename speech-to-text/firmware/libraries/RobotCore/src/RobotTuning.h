@@ -103,12 +103,15 @@ const bool  UNSURE_IS_SPEAKER = false;     // a sound with no clear direction (f
 // Camera
 const int  CAMERA_PREVIEW_MS = 3000;  // how long the display shows what the camera sees before the photo,
                                       // so you can get into the picture (also lets the exposure settle)
-// Looking with the camera ("what do you see?" and "look around"): the head tilts up this much for
-// the photos, then goes level again.
-const float LOOK_UP = 15;        // degrees (0 = look level)
 const float  LOOK_AROUND_PAN = 70;          // degrees to each side. The camera sees
                                             // ~73 degrees wide, so neighbouring photos overlap ~15%
 const int    LOOK_AROUND_DROP_FIRST = 5;    // no preview or waiting before these photos, only frames thrown
 const int    LOOK_AROUND_DROP = 2;          // away: 1st photo = the exposure settles after turning the camera
                                             // on, the others = frames from before the head stopped
-const size_t LOOK_AROUND_MAX = 600 * 1024;  // room for the three JPEGs (PSRAM; ~30-80 KB each)
+// "What do you see?" and "look around" take their photos with the head level. A face at the top or bottom
+// edge of a photo, or partly outside it, is brought to the middle: the PC finds it (/face), the head moves up or down and the photo is taken again.
+const int    LOOK_FACE_MOVES = 2;           // at most this many times per photo (0 = never). The 2nd one corrects
+                                            // the 1st: how far a half-visible face is off is a rough guess
+const float  CAMERA_FOV_V = 58;             // degrees the camera sees from top to bottom (~73 wide, 4:3)
+const int    FACE_TIMEOUT_MS = 10000;       // the PC doesn't answer in time: keep the photos as they are
+const size_t PHOTO_BUF_MAX = 600 * 1024;    // room for the three JPEGs (PSRAM; ~30-80 KB each)

@@ -128,6 +128,13 @@ bool cameraProblem(bool failed) {
   return false;
 }
 
+// The address of another service on the PC: the one of /talk with this path ("/see") at the end.
+static String pcUrl(const char* path) {
+  String url = serverUrl();
+  if (url.endsWith("/talk")) url = url.substring(0, url.length() - 5) + path;
+  return url;
+}
+
 // Sends photos to the PC's /see (the address of /talk with /see at the end), which answers like
 // /talk does, and speaks the answer. One photo: body = the JPEG, photos = "". Several: body = the
 // JPEGs one after the other, photos = where each was taken and how long it is ("left=31234,ahead=...").
@@ -137,8 +144,7 @@ bool sendToSee(const uint8_t* body, size_t bodyLen, const String& photos, void (
   else robotState = STATE_THINK;
   NetworkClientSecure tls;
   HTTPClient http;
-  String url = serverUrl();
-  if (url.endsWith("/talk")) url = url.substring(0, url.length() - 5) + "/see";
+  String url = pcUrl("/see");
   beginRequest(tls, http, url, "image/jpeg");
   if (photos.length()) http.addHeader("X-Robot-Photos", photos);
   const char* keys[] = {"X-Robot-Reply", "X-Robot-Head"};
@@ -171,28 +177,96 @@ bool sendToSee(const uint8_t* body, size_t bodyLen, const String& photos, void (
   return true;
 }
 
-// After "Let me look.": tilts the head up a bit (LOOK_UP), takes a photo and sends it to /see:
-// The robot says what it sees.
-// Returns true if it answered.
-camera_fb_t* seeFb = nullptr;    // the photo being sent (given back once it's uploaded)
+// Asks the PC (/face) if there's a face in this photo that's too close to the top or bottom edge.
+enum FaceCheck { FACE_FAILED, FACE_NONE, FACE_OK, FACE_OFF };   // FACE_OFF = too close: look `degrees` higher (+)
+static FaceCheck checkFace(const uint8_t* jpeg, size_t len, float& degrees) {
+  NetworkClientSecure tls;
+  HTTPClient http;
+  beginRequest(tls, http, pcUrl("/face"), "image/jpeg");
+  http.setTimeout(FACE_TIMEOUT_MS);
+  const char* keys[] = {"X-Robot-Face"};
+  http.collectHeaders(keys, 1);
+  int code = http.POST((uint8_t*)jpeg, len);
+  String face = http.header("X-Robot-Face");
+  http.end();
+  if (code != 200 || !face.length()) {   // no problem to show: the photos are fine without it
+    Serial.printf("Face check failed (%d), keeping the photos as they are\n", code);
+    return FACE_FAILED;
+  }
+  if (face == "none") return FACE_NONE;
+  if (face == "ok") return FACE_OK;
+  // how far the face is from the middle, as a part of the photo's height -> the angle to it
+  degrees = atanf(face.toFloat() * 2 * tanf(radians(CAMERA_FOV_V / 2))) * RAD_TO_DEG;
+  return FACE_OFF;
+}
+
+// The photos to send, one after the other (PSRAM, made at the first look).
+static uint8_t* photoBuf = nullptr;
+static bool photoAlloc() {
+  if (!photoBuf) photoBuf = (uint8_t*)ps_malloc(PHOTO_BUF_MAX);
+  if (!photoBuf) Serial.println("Camera: no memory for the photos");
+  return photoBuf;
+}
+
+// Copies a photo into photoBuf at `at` and gives it back to the camera. Returns its length, 0 = no room.
+static size_t keepPhoto(camera_fb_t* fb, size_t at) {
+  size_t len = at + fb->len <= PHOTO_BUF_MAX ? fb->len : 0;
+  if (len) memcpy(photoBuf + at, fb->buf, len);
+  esp_camera_fb_return(fb);
+  return len;
+}
+
+// The photo at photoBuf + at (len bytes) was taken with the head level, turned to pan. If someone's face
+// is at its top or bottom edge, moves the head up or down to bring the face to the middle and takes the
+// photo again, in the same place. Returns the photo's length. name, percent = for the log and the bar
+// under the photo. checkFaces: false = don't check; set to false if the PC can't check.
+static size_t centerFace(const char* name, float pan, size_t at, size_t len, int percent, bool& checkFaces) {
+  if (!checkFaces) return len;
+  float nod = 0, off = 0;
+  FaceCheck face = checkFace(photoBuf + at, len, off);
+  for (int move = 0; face == FACE_OFF && move < LOOK_FACE_MOVES; move++) {
+    nod += off;
+    Serial.printf("Camera: %s, face near the edge, looking %.0f deg %s\n", name, fabsf(off), off > 0 ? "up" : "down");
+    robotBody->lookAt(pan, nod);
+    camera_fb_t* fb = snapNow(LOOK_AROUND_DROP, percent);
+    if (!fb) break;                      // keep the photo from before
+    // checked before it replaces the photo from before: if the face is gone, that one was better
+    face = checkFace(fb->buf, fb->len, off);
+    if (face == FACE_NONE) {
+      Serial.printf("Camera: %s, lost the face, keeping the photo from before\n", name);
+      esp_camera_fb_return(fb);
+      break;
+    }
+    size_t newLen = keepPhoto(fb, at);
+    if (newLen) len = newLen;
+  }
+  if (face == FACE_FAILED) checkFaces = false;   // don't wait for the PC again at the next spot
+  return len;
+}
+
+// After "Let me look.": takes a photo with the head level (again, if a face is at its top or bottom
+// edge: see centerFace) and sends it to /see: the robot says what it sees. Returns true if it answered.
 bool lookAndTell() {
   if (!robotConfig.useCamera) return cameraProblem(false);
+  if (!photoAlloc()) return cameraProblem(true);
   bool canTurn = robotBody->canTurnHead();
+  float pan = robotBody->restPan();
   robotState = STATE_LISTEN;            // eyes wide while looking (takePhoto then shows the camera's picture instead)
   previewAround = false;
-  if (canTurn) robotBody->lookAt(robotBody->restPan(), LOOK_UP);   // there before the photo, so it isn't blurred
+  if (canTurn) robotBody->lookAt(pan, 0);   // there before the photo, so it isn't blurred
   Serial.println("Camera: on, taking a photo...");
-  seeFb = takePhoto();
-  if (!seeFb) {
-    if (canTurn) robotBody->lookAt(robotBody->restPan(), 0);
+  camera_fb_t* fb = takePhoto();
+  size_t len = fb ? keepPhoto(fb, 0) : 0;
+  if (!len) {
+    if (fb) esp_camera_deinit();        // too big (takePhoto turned it off itself if it failed)
     robotBody->lookDone();
     return cameraProblem(true);
   }
+  bool checkFaces = canTurn && LOOK_FACE_MOVES > 0;
+  len = centerFace("photo", pan, 0, len, 100, checkFaces);
   robotBody->lookLevel();        // photo taken: level again, while the PC thinks
-  Serial.printf("Camera: %ux%u photo, %u bytes, sending...\n", seeFb->width, seeFb->height, seeFb->len);
-  return sendToSee(seeFb->buf, seeFb->len, "", [] {
-    esp_camera_fb_return(seeFb);
-    seeFb = nullptr;
+  Serial.printf("Camera: %u bytes, sending...\n", (unsigned)len);
+  return sendToSee(photoBuf, len, "", [] {
     esp_camera_deinit();         // camera off until the next "what do you see?"
     Serial.println("Camera: off");
     robotBody->lookDone();         // back to moving only while thinking or speaking
@@ -200,19 +274,15 @@ bool lookAndTell() {
 }
 
 // "Happy, look around": the head turns left, straight ahead and right with the camera on, one
-// photo at each, tilted up by LOOK_UP. The camera is in the head, so each photo shows that direction.
-uint8_t* aroundBuf = nullptr;
+// photo at each, with the head level. The camera is in the head, so each photo shows that direction.
+// If someone's face is at the top or bottom edge, the head moves up or down and takes that photo again.
 
 // After "Let me look around.": takes the photos, turns back and sends them all to /see: the robot says
 // where it is. A robot that can't turn its head takes one photo straight ahead. Returns true if it answered.
 bool lookAround() {
   if (!robotConfig.useCamera) return cameraProblem(false);
   bool canTurn = robotBody->canTurnHead();
-  if (!aroundBuf) aroundBuf = (uint8_t*)ps_malloc(LOOK_AROUND_MAX);
-  if (!aroundBuf) {
-    Serial.println("Look around: no memory for the photos");
-    return cameraProblem(true);
-  }
+  if (!photoAlloc()) return cameraProblem(true);
   robotState = STATE_LISTEN;
   previewAround = true;
   Serial.println("Camera: on, looking around...");
@@ -224,23 +294,25 @@ bool lookAround() {
   struct Spot { const char* name; float pan; };
   const Spot spots[] = {{"left", pan}, {"ahead", 0}, {"right", -pan}};
   int count = canTurn ? 3 : 1;
+  bool checkFaces = canTurn && LOOK_FACE_MOVES > 0;
   size_t used = 0;
   String photos;                 // "left=31234,ahead=29876,right=33012"
   for (int i = 0; i < count; i++) {
     const Spot& s = canTurn ? spots[i] : spots[1];
-    if (canTurn) robotBody->lookAt(s.pan, LOOK_UP);
-    camera_fb_t* fb = snapNow(i == 0 ? LOOK_AROUND_DROP_FIRST : LOOK_AROUND_DROP, (i + 1) * 100 / count);
+    if (canTurn) robotBody->lookAt(s.pan, 0);   // level; only a face near the edge moves it up or down
+    int percent = (i + 1) * 100 / count;
+    camera_fb_t* fb = snapNow(i == 0 ? LOOK_AROUND_DROP_FIRST : LOOK_AROUND_DROP, percent);
     if (!fb) break;
-    if (used + fb->len <= LOOK_AROUND_MAX) {
-      memcpy(aroundBuf + used, fb->buf, fb->len);
-      used += fb->len;
-      if (photos.length()) photos += ",";
-      photos += String(s.name) + "=" + String((unsigned)fb->len);
-      Serial.printf("Camera: %s, %u bytes\n", s.name, fb->len);
-    } else {
-      Serial.printf("Camera: %s photo too big (%u bytes), left out\n", s.name, fb->len);
+    size_t len = keepPhoto(fb, used);
+    if (!len) {
+      Serial.printf("Camera: %s photo too big, left out\n", s.name);
+      continue;
     }
-    esp_camera_fb_return(fb);
+    len = centerFace(s.name, s.pan, used, len, percent, checkFaces);
+    used += len;
+    if (photos.length()) photos += ",";
+    photos += String(s.name) + "=" + String((unsigned)len);
+    Serial.printf("Camera: %s, %u bytes\n", s.name, (unsigned)len);
   }
   robotBody->lookLevel();        // turn back to where it was looking, and level, while the PC thinks
   if (!used) {
@@ -251,7 +323,7 @@ bool lookAround() {
     return cameraProblem(true);
   }
   Serial.printf("Camera: sending %s...\n", photos.c_str());
-  bool answered = sendToSee(aroundBuf, used, photos, [] {
+  bool answered = sendToSee(photoBuf, used, photos, [] {
     esp_camera_deinit();         // camera off until the next look
     Serial.println("Camera: off");
     robotBody->lookDone();         // back to moving only while thinking or speaking

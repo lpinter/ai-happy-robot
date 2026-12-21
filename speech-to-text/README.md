@@ -28,6 +28,7 @@ Run all commands in **PowerShell** (Start menu → "PowerShell"), not in the old
 |------|--------------|
 | `brain/stt_server.py` | The PC server: Whisper + LM Studio + Kokoro |
 | `brain/documents.py` | Finds the passages in your own documents that fit a question (Step 9) |
+| `brain/faces.py` | Finds faces at the edge of a camera photo (with `face_detection_yunet_2023mar.onnx`) |
 | `brain/requirements.txt` | Python packages for the server |
 | `brain/start_happy.ps1` | Starts LM Studio's server, then `stt_server.py`, and logs to `brain/logs/stt_server.log` |
 | `brain/install_autostart.ps1` | Makes Windows run `start_happy.ps1` 30 s after every start-up |
@@ -585,23 +586,29 @@ whoever talks are fixed in the sketch: `SPEAK_NOD`, `SPEAK_SWAY`, `MAX_SPEED`, `
   "hide everything") hides all of the above at once: help, heard text, settings list, signal and
   level bars, and the settings-change notice. Skips the AI too
 - What Happy sees: "Happy, what do you see?" (or "what can you see", "what are you looking at",
-  "look at this") makes Happy say "Let me look.", tilt its head up 15 degrees (`LOOK_UP`; level
-  again after the photo) and turn its camera on. For 3 seconds
+  "look at this") makes Happy say "Let me look.", hold its head level and turn its camera on. For 3 seconds
   (`CAMERA_PREVIEW_MS`) the display shows what the camera sees, like a mirror, so you can get into
   the picture; a bar of dashes under it fills up and is full when the 640x480 photo is taken. The
-  photo stays on the display for a moment, the camera goes off again and the photo goes to the
-  server's `/see`. Gemma looks at the photo and
+  photo stays on the display for a moment. If someone's face is at its top or bottom edge, Happy moves
+  its head to bring the face to the middle and takes it again (see "look around" below). Then the
+  camera goes off again and the photo goes to the server's `/see`. Gemma looks at the photo and
   Happy says what it sees. The LM Studio model must be one that reads images (Gemma 4 does); if it
   can't, Happy says "Sorry, I can't see right now." and the server log shows why. The last photo is
   saved as `last_photo.jpg` next to `last_recording.wav`. No camera? Set `USE_CAMERA = false` in
   the sketch
 - Where Happy is: "Happy, look around and tell me where you are" (or "where are you", "what's
   around you") makes Happy say "Let me look around." The camera is in its head, so it turns its
-  head left, straight ahead and right (`LOOK_AROUND_PAN` degrees), tilted up 15 degrees
-  (`LOOK_UP`), and takes a photo at each spot right away (no 3-second preview like "what do you see?"),
+  head left, straight ahead and right (`LOOK_AROUND_PAN` degrees), held level, and takes
+  a photo at each spot right away (no 3-second preview like "what do you see?"),
   then turns back and sends all three to `/see` together. Gemma says what kind of place it is and
   what's around. The photos are saved as `last_photo_left.jpg`, `last_photo_ahead.jpg` and
-  `last_photo_right.jpg`. Without servos it takes one photo straight ahead
+  `last_photo_right.jpg`. Without servos it takes one photo straight ahead.
+  If someone's face is close to the top or bottom edge of a photo, or partly outside it,
+  Happy moves its head up or down to bring the face to the middle and takes that photo again (at most
+  `LOOK_FACE_MOVES` times per photo; 0 = never). The server finds the face (`/face`, `brain/faces.py`);
+  if it finds none, it asks Gemma whether someone's head is cut off, which takes about a second per
+  photo. Small faces (pictures on the wall, reflections) don't count. The server log shows
+  `face   : -0.42 (below the middle, ...)`, `ok` or `none` for every photo
 - Every change also shows on the bottom line of the display for 30 seconds (`NOTICE_MS`), e.g.
   `volume 70 -> 50` (name in cyan, values in orange), or `settings reset`. Not while the settings
   list is up, as that shows the new value itself

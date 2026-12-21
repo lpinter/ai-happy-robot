@@ -30,6 +30,11 @@ Endpoints:
                 Gemma looks at the photo and answers the question that asked for it.
                 Several photos ("look around"): the JPEGs one after the other, with request header
                 X-Robot-Photos: "left=31234,ahead=29876,right=33012" (where each was taken, its bytes)
+  POST /face  JPEG photo in -> is there a face too close to the top or bottom edge? X-Robot-Face: "none"
+                (no face), "ok" (it's fine) or how far the face is from the middle, as a part of the
+                photo's height, e.g. "-0.42" (+ = above the middle). The same as JSON in the body.
+                "what do you see" and "look around" ask this for every photo, move the head and
+                take the photo again
   POST /stt   audio in -> JSON {"text": ..., "reply": ...}  (no speech, handy for debugging)
   POST /chat  {"text": "..."} -> JSON reply                  (tests LM Studio without a mic)
   POST /say   {"text": "..."} -> WAV file                    (tests the voice; add "chat": true to
@@ -82,12 +87,14 @@ a list of the commands it reacts to, or brings the face back. "Happy, clear scre
 (clear) hides everything the display shows (help page, heard text, settings list, signal and level
 bars, the settings-change notice) and brings the face back.
 "Happy, what do you see?" (or "what can you see", "look at this"): the answer is "Let me look." with
-X-Robot-Show: see; the robot turns its camera on, takes one photo, turns it off again and POSTs the
-photo to /see. Gemma (it must be a model that takes images) looks at it and the robot speaks what it
+X-Robot-Show: see; the robot turns its camera on, takes one photo (again, if a face is at its top or
+bottom edge: see /face), turns it off again and POSTs the photo to /see. Gemma (it must be a model that takes images) looks at it and the robot speaks what it
 sees. The last photo is kept as last_photo.jpg next to the recordings.
 "Happy, look around and tell me where you are" (or "where are you", "what's around you"): the answer
 is "Let me look around." with X-Robot-Show: look_around; the robot turns its head left, straight
-ahead and right, takes a photo at each and POSTs all three to /see. Gemma says where the robot is. They
+ahead and right, takes a photo at each and POSTs all three to /see. Gemma says where the robot is. If
+someone's face is at the top or bottom edge of a photo, or partly outside it (POST /face), the robot
+first moves its head up or down to bring the face to the middle and takes that photo again. They
 are kept as last_photo_left.jpg, last_photo_ahead.jpg and last_photo_right.jpg.
 
 Audio in (/talk and /stt):
@@ -137,6 +144,7 @@ import torch
 import whisper
 
 import documents
+import faces
 
 # Kokoro's model code triggers harmless PyTorch deprecation warnings; keep the log readable
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -450,6 +458,15 @@ def split_photos(body: bytes, header: str):
         photos.append((place.strip().lower() or "photo", jpeg))
     return photos or None
 LOOK_FAILED = "Sorry, I can't see right now."
+# When faces.py finds no face in a photo: with only the hair or the chin in the photo there's no face to
+# find, but Gemma can tell that someone's head is cut off, and at which edge.
+CUT_OFF_QUESTION = (
+    "Is a real person's head cut off by the top or bottom edge of this picture, so that their face is only "
+    "partly visible or just out of view? Answer with one word: \"top\" if the head is cut off at the top edge "
+    "(you see the chin, neck or body below it), \"bottom\" if it is cut off at the bottom edge (you see only "
+    "hair or forehead), or \"no\" (no person, or the whole face is visible).")
+CUT_OFF_OFFSET = 0.55    # where the face's middle is then, about: just outside that edge (the edge = 0.5)
+CUT_OFF_TIMEOUT_S = 8    # the robot is waiting with its head turned (it gives up after 10 s)
 
 
 def bar_display_command(text: str):
@@ -915,6 +932,31 @@ def ask_llm(robot: Robot, text: str, settings: dict = None, photos: list = None)
     return result
 
 
+def cut_off_head(jpeg: bytes) -> float:
+    """Asks Gemma if someone's head is cut off at the top or bottom edge of the photo (about 1 s).
+    Returns CUT_OFF_OFFSET (top), -CUT_OFF_OFFSET (bottom) or 0 (no, or Gemma can't tell)."""
+    payload = {
+        "model": args.lm_model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": CUT_OFF_QUESTION},
+            {"type": "image_url",
+             "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")}}]}],
+        "max_tokens": 5,
+        "temperature": 0,
+        "reasoning_effort": "none",
+    }
+    req = urllib.request.Request(
+        args.lm_url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=CUT_OFF_TIMEOUT_S) as r:
+            answer = (json.load(r)["choices"][0]["message"].get("content") or "").lower()
+    except (OSError, ValueError, LookupError) as e:   # the photo is used as it is
+        print(f"  (Gemma can't check the photo for a cut-off head: {e})")
+        return 0.0
+    return CUT_OFF_OFFSET if "top" in answer else -CUT_OFF_OFFSET if "bottom" in answer else 0.0
+
+
 # ---------------------------------------------------------------- text-to-speech (Kokoro)
 
 def tts_pipeline(voice: str):
@@ -1159,12 +1201,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._allowed():
             return
-        routes = {"/talk": self._talk, "/see": self._see, "/stt": self._stt, "/chat": self._chat,
-                  "/say": self._say}
+        routes = {"/talk": self._talk, "/see": self._see, "/face": self._face, "/stt": self._stt,
+                  "/chat": self._chat, "/say": self._say}
         route = routes.get(self.path)
         if route:
             return route()
-        self._send_json(404, {"error": "use POST /talk, /see, /stt, /chat or /say"})
+        self._send_json(404, {"error": "use POST /talk, /see, /face, /stt, /chat or /say"})
 
     def _stt(self):
         robot = self._robot()
@@ -1229,6 +1271,33 @@ class Handler(BaseHTTPRequestHandler):
             result.update(ask_llm(robot, question, {}, photos=photos))   # {}: no setting changes from a photo
         print(f"  {robot.name:<7}: {result.get('reply') or result.get('llm_error')}")
         self._send_speech(robot, result, result.get("reply") or LOOK_FAILED)
+
+    def _face(self):
+        """One photo of "what do you see?" or "look around": is there a face too close to the top or bottom edge, and how
+        far is it from the middle? The robot then moves its head and takes the photo again."""
+        robot = self._robot()
+        if robot is None:
+            return
+        jpeg = self._read_body()
+        if jpeg[:2] != b"\xff\xd8":
+            return self._send_json(400, {"error": "send a JPEG photo (Content-Type: image/jpeg)"})
+        t0 = time.time()
+        face = None
+        try:
+            face = faces.find_face(jpeg)
+        except Exception as e:   # e.g. OpenCV isn't installed: Gemma can still see a cut-off head
+            print(f"  (face detector failed: {type(e).__name__}: {e})")
+        if face:
+            off, by = faces.offset(*face), "YuNet"
+        else:
+            off, by = 0.0 if args.no_llm else cut_off_head(jpeg), "Gemma"
+        answer = f"{off:+.2f}" if off else "ok" if face else "none"
+        print(f"[{robot.name}] face   : {answer}"
+              + (f" ({'above' if off > 0 else 'below'} the middle, found by {by})" if off else "")
+              + f" in {time.time() - t0:.2f}s")
+        body = json.dumps({"face": answer, "top": face and round(face[0], 2),
+                           "bottom": face and round(face[1], 2)}).encode("utf-8")
+        self._send(200, body, "application/json; charset=utf-8", {"X-Robot-Face": answer})
 
     def _chat(self):
         req = self._read_json()   # {"text": "...", "robot": "furby"} (no robot = Happy)
@@ -1363,7 +1432,7 @@ def main():
         raise SystemExit(f"Port {args.port} is busy ({e}). Is another stt_server.py already running?")
     if embedder:   # only now, so a second copy that can't get the port never touches the index
         documents.watch(lambda: [r.library for r in list(robots.values())])
-    print(f"Listening on http://{args.host}:{args.port}  (POST /talk /see /stt /chat /say, GET /health /memory /settings /documents)")
+    print(f"Listening on http://{args.host}:{args.port}  (POST /talk /see /face /stt /chat /say, GET /health /memory /settings /documents)")
     server.serve_forever()
 
 

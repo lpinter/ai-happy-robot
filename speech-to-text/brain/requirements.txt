@@ -6,4 +6,5 @@ kokoro           # text-to-speech (Happy's voice)
 soundfile
 pypdf            # reads the PDFs in robots/<name>/documents/
 cryptography     # for PDFs that are encrypted but open without a password (many manuals)
+opencv-python-headless   # finds faces in the camera's photos (faces.py)
 numpy==2.5.4     # pinned: Windows Smart App Control blocks 2.5.5's DLLs (not yet "reputable")
