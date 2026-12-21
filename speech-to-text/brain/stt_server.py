@@ -37,7 +37,9 @@ Endpoints:
   GET  /health
   GET  /memory                                               (what Happy remembers long-term)
   GET  /settings                                             (the robot's settings, as last reported)
-              both take ?robot=furby
+  GET  /documents                                            (the documents Happy can answer from;
+                                                              &q=question shows the passages it finds)
+              all three take ?robot=furby
 
 Several robots: each one sends its name (X-Happy-Robot) and has its own folder, robots/<name>/,
 with its personality.md, memory.md and an optional robot.json (wake words, voice; see "robots"
@@ -48,6 +50,9 @@ the second waits a few seconds longer.
 Long-term memory: when Happy learns something worth keeping it adds [REMEMBER: ...] to its answer;
 the server strips the tag, appends the fact to memory.md, and puts memory.md into the system prompt
 on every request. Edit or delete lines in memory.md by hand any time.
+
+Documents: put .pdf, .txt or .md files in robots/<name>/documents/ and Happy answers from them. The
+passages that fit a question are given to Gemma with it (see documents.py); --no-documents = off.
 
 Head moves: when asked to turn its head, Happy adds [HEAD: left, right, center] to its answer; the
 server strips the tag and sends the moves to the ESP32 in X-Happy-Head, which moves servo 1
@@ -124,6 +129,8 @@ import numpy as np
 import torch
 import whisper
 
+import documents
+
 # Kokoro's model code triggers harmless PyTorch deprecation warnings; keep the log readable
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -138,6 +145,7 @@ model_lock = Lock()  # one transcription at a time on the GPU
 tts = None           # Kokoro pipelines by language code (a voice's first letter); None = --no-tts
 tts_lock = Lock()
 args = None
+embedder = None      # turns text into numbers for the document search; None = --no-documents
 # The secret the robot sends (X-Happy-Key) when it talks to the PC through the Cloudflare Tunnel.
 DEFAULT_KEY_FILE = BRAIN_DIR / "happy_key.txt"
 happy_key = ""
@@ -147,6 +155,7 @@ happy_key = ""
 # and has its own folder, robots/<name>/:
 #   personality.md  its character (without it: a plain built-in one)
 #   memory.md       its long-term memory (made when it first learns something)
+#   documents/      optional: .pdf, .txt and .md files it can answer from (see documents.py)
 #   robot.json      optional: {"wake_words": ["furby", "furbie"], "voice": "am_puck", "speed": 1.1,
 #                   "title": "Furby"}  (wake_words default: its name; [] = answer everything)
 #   secrets.h       the firmware's Wi-Fi and server settings for this robot (make upload <name>)
@@ -187,6 +196,8 @@ class Robot:
         self.history = []                 # recent turns, so it remembers the conversation
         self.history_lock = Lock()
         self.memory_lock = Lock()         # its long-term memory file
+        self.library = documents.Library(name, self.folder, embedder, args.doc_min_score,
+                                         args.doc_passages, {self.title, *self.wake_words}) if embedder else None
         self.settings = {}                # its latest settings report: name -> (value, low, high)
         self.look_question = ""           # what was said to make it look ("what do you see?"), for /see
         try:
@@ -708,6 +719,19 @@ def ask_llm(robot: Robot, text: str, settings: dict = None, photos: list = None)
     "left" / "ahead" / "right"."""
     settings = settings if settings is not None else robot.settings
     content = text
+    sources = []
+    t0 = time.time()
+    if robot.library and not photos:
+        try:
+            found = robot.library.search(text)
+        except Exception as e:   # the documents are an extra: without them Happy still answers
+            print(f"  (documents not searched: {e})")
+            found = []
+        if found:
+            content = documents.with_passages(text, found, robot.title)
+            sources = [{k: p[k] for k in ("file", "page", "score")} for p in found]
+            print(f"  docs   : {', '.join(f'{p['file']} p{p['page']} ({p['score']})' for p in found)} "
+                  f"in {time.time() - t0:.2f}s")
     if photos:
         if len(photos) == 1 and not photos[0][0]:
             note = LOOK_NOTE
@@ -730,7 +754,6 @@ def ask_llm(robot: Robot, text: str, settings: dict = None, photos: list = None)
     req = urllib.request.Request(
         args.lm_url, data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST")
-    t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=300) as r:  # first call loads the model: slow
             data = json.load(r)
@@ -755,13 +778,15 @@ def ask_llm(robot: Robot, text: str, settings: dict = None, photos: list = None)
     remembered_reply = reply + (f"\n[HEAD: {', '.join(moves)}]" if moves else "") \
                               + (f"\n[SET: {', '.join(changes)}]" if changes else "")
     with robot.history_lock:
-        # the photo itself isn't kept (too big to send every time): only that there was one
+        # document passages and photos aren't kept (too big to send every time): only that there was a photo
         looked = "" if not photos else " [you looked with your camera]" if len(photos) == 1 \
             else " [you turned your head and looked around with your camera]"
         robot.history.extend([{"role": "user", "content": text + looked},
                               {"role": "assistant", "content": remembered_reply}])
         del robot.history[:-2 * args.history]   # keep the last N exchanges
     result = {"reply": reply, "seconds_llm": round(time.time() - t0, 2)}
+    if sources:
+        result["sources"] = sources
     if moves:
         result["head"] = moves
         print(f"  head   : {', '.join(moves)}")
@@ -976,7 +1001,7 @@ class Handler(BaseHTTPRequestHandler):
                                   "voice": None if tts is None else args.voice,
                                   "robots": sorted(robots)})
             return
-        if url.path not in ("/memory", "/settings"):
+        if url.path not in ("/memory", "/settings", "/documents"):
             return self._send_json(404, {"error": "not found"})
         robot = self._robot((query.get("robot") or [None])[0])   # e.g. /memory?robot=furby
         if robot is None:
@@ -984,6 +1009,17 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/memory":
             self._send_json(200, {"robot": robot.name, "file": robot.memory or None,
                                   "memories": read_memories(robot)})
+        elif url.path == "/documents":
+            if robot.library is None:
+                return self._send_json(503, {"error": "documents are off (--no-documents)"})
+            answer = {"robot": robot.name, **robot.library.status()}
+            question = (query.get("q") or [""])[0].strip()
+            if question:   # what it finds, also what's below the minimum score: to tune --doc-min-score
+                try:
+                    answer.update(min_score=args.doc_min_score, found=robot.library.rank(question))
+                except Exception as e:
+                    return self._send_json(503, {"error": f"can't search: {e}"})
+            self._send_json(200, answer)
         else:
             self._send_json(200, {"robot": robot.name,
                                   "settings": {k: {"value": v, "min": lo, "max": hi}
@@ -1103,7 +1139,7 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    global model, tts, args, happy_key
+    global model, tts, args, happy_key, embedder
     p = argparse.ArgumentParser(description="Happy: Whisper + LM Studio + Kokoro server")
     p.add_argument("--model", default="large-v3-turbo",
                    help="Whisper model: tiny, base, small, medium, large-v3, large-v3-turbo (= turbo; .en = English-only)")
@@ -1112,13 +1148,22 @@ def main():
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--save-dir", default=".",
                    help="where to write last_recording.wav, in a folder per robot ('' to disable)")
-    p.add_argument("--lm-url", default="http://localhost:1234/v1/chat/completions")
+    p.add_argument("--lm-url", default="http://127.0.0.1:1234/v1/chat/completions",
+                   help="LM Studio (127.0.0.1, not localhost: Windows tries IPv6 first, which costs 2 s per answer)")
     p.add_argument("--lm-model", default="google/gemma-4-26b-a4b-qat",
                    help="model id from: curl.exe http://localhost:1234/v1/models")
     p.add_argument("--robots-dir", default=str(DEFAULT_ROBOTS_DIR),
                    help="one folder per robot: personality.md, memory.md, robot.json, secrets.h")
     p.add_argument("--history", type=int, default=6, help="how many past exchanges each robot remembers")
     p.add_argument("--no-memory", action="store_true", help="no long-term memory (memory.md) for any robot")
+    p.add_argument("--no-documents", action="store_true",
+                   help="don't answer from the files in robots/<name>/documents/")
+    p.add_argument("--embed-model", default="text-embedding-nomic-embed-text-v1.5",
+                   help="LM Studio's embedding model for the document search")
+    p.add_argument("--doc-passages", type=int, default=4,
+                   help="how many document passages Gemma gets at most (more = slower answers)")
+    p.add_argument("--doc-min-score", type=float, default=0.70,
+                   help="how well a passage must fit the question; higher = documents are used less often")
     p.add_argument("--no-llm", action="store_true", help="speech-to-text only, skip LM Studio")
     p.add_argument("--no-head", action="store_true", help="don't tell Happy it can turn its head")
     p.add_argument("--no-settings", action="store_true",
@@ -1147,6 +1192,9 @@ def main():
     print(f"Internet requests: {'need the key in ' + args.key_file if happy_key else 'refused (no key file)'}")
     if args.language == "auto":
         args.language = None
+
+    if not args.no_documents and not args.no_llm:
+        embedder = documents.Embedder(args.lm_url, args.embed_model)
 
     # every robot with a folder, loaded now so the log shows them all (others are added when they talk)
     found = sorted(d.name for d in Path(args.robots_dir).glob("*/") if d.is_dir())
@@ -1183,7 +1231,9 @@ def main():
         server = Server((args.host, args.port), Handler)
     except OSError as e:
         raise SystemExit(f"Port {args.port} is busy ({e}). Is another stt_server.py already running?")
-    print(f"Listening on http://{args.host}:{args.port}  (POST /talk /see /stt /chat /say, GET /health /memory /settings)")
+    if embedder:   # only now, so a second copy that can't get the port never touches the index
+        documents.watch(lambda: [r.library for r in list(robots.values())])
+    print(f"Listening on http://{args.host}:{args.port}  (POST /talk /see /stt /chat /say, GET /health /memory /settings /documents)")
     server.serve_forever()
 
 

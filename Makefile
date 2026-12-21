@@ -1,4 +1,4 @@
-.PHONY: list create-scheduled-task restart stop-server start-server check-server upload serial robots create-robot
+.PHONY: list create-scheduled-task restart stop-server start-server check-server check-documents upload serial robots create-robot
 
 # Plain "make" runs "make list".
 .DEFAULT_GOAL := list
@@ -8,10 +8,12 @@ list:
 	@echo "Usage: make <target> [arguments]"
 	@echo ""
 	@echo "  make list                          Show this list (default target)"
-	@echo "  make restart                       Restart the Happy Brain server and free port 8000"
-	@echo "  make stop-server                   Stop the Happy server and LM Studio's server, unload its models to free VRAM"
+	@echo "  make restart                       Restart the Happy Brain server (asks for admin via UAC if needed)"
+	@echo "  make stop-server                   Stop the Happy server and LM Studio's server, unload its models to free VRAM (asks for admin if needed)"
 	@echo "  make start-server                  Start LM Studio's server (port 1234) again"
 	@echo "  make check-server                  Call the server health endpoint on localhost:8000"
+	@echo "  make check-documents [robot]       Show the documents the robots can answer from"
+	@echo "                                       options: Q=\"question\"  (shows the passages it finds)"
 	@echo "  make create-scheduled-task         Create or replace the Happy Brain autostart task (asks for admin via UAC)"
 	@echo "  make upload <robot>                Compile and upload the stt_client sketch to a robot (ESP32-S3)"
 	@echo "                                       options: PORT=$(PORT) BAUD=$(BAUD)  (FQBN and SKETCH are also overridable)"
@@ -34,15 +36,17 @@ ROBOTS_DIR := speech-to-text/robots
 ROBOTS     := $(notdir $(patsubst %/,%,$(wildcard $(ROBOTS_DIR)/*/)))
 ROBOT      ?= $(firstword $(filter $(ROBOTS),$(MAKECMDGOALS)))
 
-# Restart the Happy Brain server (scheduled task) and free port 8000
+# Restart the Happy Brain server (scheduled task). Asks for admin via UAC if the old server can't be
+# stopped without it, and fails if the old server is still running.
 restart:
-	powershell -NoProfile -Command "Stop-ScheduledTask -TaskName 'Happy Brain'; Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object @{Name='Id';Expression='OwningProcess'} -Unique | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2; Start-ScheduledTask -TaskName 'Happy Brain'"
+	powershell -NoProfile -ExecutionPolicy Bypass -File tools/restart_server.ps1
 
 # Stop the Happy brain server (scheduled task + port 8000), then LM Studio's server (port 1234) and
 # unload its models, freeing the VRAM/RAM they use. The LM Studio app itself stays open;
-# "make restart" or start_happy.ps1 brings the servers back.
+# "make restart" or start_happy.ps1 brings the servers back. Asks for admin via UAC if Happy's server
+# can't be stopped without it, and fails if something is still running.
 stop-server:
-	powershell -NoProfile -Command "Stop-ScheduledTask -TaskName 'Happy Brain' -ErrorAction SilentlyContinue; Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object @{Name='Id';Expression='OwningProcess'} -Unique | Stop-Process -Force; \$$lms = Join-Path \$$env:USERPROFILE '.lmstudio\bin\lms.exe'; if (Test-Path \$$lms) { & \$$lms unload --all; & \$$lms server stop } else { Write-Host 'lms.exe not found - stop LM Studio''s server yourself (Developer tab)' }"
+	powershell -NoProfile -ExecutionPolicy Bypass -File tools/stop_server.ps1 -LmStudio
 
 # Start LM Studio's server again (same command start_happy.ps1 uses; cmd merges lms's stderr output)
 start-server:
@@ -55,6 +59,11 @@ create-scheduled-task:
 
 check-server:
 	curl http://localhost:8000/health
+
+# Show the documents each robot can answer from, and any that couldn't be read:
+# make check-documents / make check-documents happy / make check-documents happy Q="how do I charge the battery"
+check-documents:
+	@powershell -NoProfile -ExecutionPolicy Bypass -File tools/check_documents.ps1 -Robot "$(ROBOT)" -Question "$(Q)"
 
 BAUD   ?= 115200
 

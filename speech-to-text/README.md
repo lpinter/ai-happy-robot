@@ -27,12 +27,14 @@ Run all commands in **PowerShell** (Start menu → "PowerShell"), not in the old
 | File | What it does |
 |------|--------------|
 | `brain/stt_server.py` | The PC server: Whisper + LM Studio + Kokoro |
+| `brain/documents.py` | Finds the passages in your own documents that fit a question (Step 9) |
 | `brain/requirements.txt` | Python packages for the server |
 | `brain/start_happy.ps1` | Starts LM Studio's server, then `stt_server.py`, and logs to `brain/logs/stt_server.log` |
 | `brain/install_autostart.ps1` | Makes Windows run `start_happy.ps1` 30 s after every start-up |
 | `firmware/stt_client/stt_client.ino` | ESP32 sketch: listens, sends audio, plays the answer, shows Happy's face on the OLED |
 | `robots/happy/personality.md` | Happy's character. Gemma reads it before every answer |
 | `robots/happy/memory.md` | What Happy has learned from you. Gemma reads it before every answer, and Happy adds to it |
+| `robots/happy/documents/` | Optional: your PDF, text and Markdown files that Happy can answer from (Step 9) |
 | `robots/happy/secrets.h` | Happy's Wi-Fi and PC address for the firmware (from `firmware/stt_client/secrets.example.h`) |
 | `robots/happy/robot.json` | Optional: Happy's wake words and voice |
 | `robots/furby/...` | The same for a second robot named Furby (Step 12) |
@@ -157,7 +159,7 @@ cd D:\_Laci\_Current\Projects\Git\AI\ai-happy-robot\speech-to-text\brain
 The **first start downloads the models** (Whisper ~1.6 GB, Kokoro ~330 MB, plus a small language
 pack), which takes a few minutes. Later starts take about 20 seconds. It's ready when it prints:
 ```
-Listening on http://0.0.0.0:8000  (POST /talk /stt /chat /say, GET /health /memory /settings)
+Listening on http://0.0.0.0:8000  (POST /talk /stt /chat /say, GET /health /memory /settings /documents)
 ```
 
 Leave this window open: it shows everything Happy hears and says.
@@ -172,6 +174,7 @@ Useful options (add them after `stt_server.py`):
 | `--port` | `8000` | Port the ESP32 connects to |
 | `--no-tts` | off | Skip loading Happy's voice. Starts faster, but the robot gets no spoken answer |
 | `--no-settings` | off | Don't let Happy change the robot's settings by voice (see Step 9) |
+| `--no-documents` | off | Don't answer from the files in `robots/<name>/documents/` (see Step 9) |
 
 The voice options (`--voice`, `--speed`) are in the [text-to-speech guide](../text-to-speech/README.md).
 
@@ -485,6 +488,37 @@ server removes it before speaking, saves the fact, and prints `memory : ...` in 
 - Teach on purpose: "Happy, remember that Jane is our friend"
 - Turn it off: `py stt_server.py --no-memory`
 
+### Answers from your own documents
+
+Happy can look things up in your files: manuals, notes, recipes. Everything stays on the PC.
+
+1. Once: install the PDF reader (in the `brain` folder), and check that LM Studio has the embedding
+   model `text-embedding-nomic-embed-text-v1.5` (it's in the list of `lms ls`):
+   ```powershell
+   .venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+2. Make the folder `robots/happy/documents/` and copy `.pdf`, `.txt` or `.md` files into it.
+   Give them names Happy can say, like `dishwasher-manual.pdf`.
+3. Within about 10 seconds the log shows `Documents of happy: dishwasher-manual.pdf: 85 passages in ...`.
+   New, changed and deleted files are noticed by themselves, no restart needed.
+4. Ask: "Happy, what does error E4 mean on the dishwasher?", then "And how do I fix it?"
+
+How it works: each file is cut into short passages, and a small model turns each one into numbers that
+capture its meaning. The passages closest to your question (at most 4) go to Gemma together with it.
+If nothing fits, Happy answers as usual. When it uses them, the log shows a `docs   :` line.
+
+- See the files, and any that couldn't be read: `make check-documents` in the repo folder
+- See what a question finds: `make check-documents happy Q="dishwasher error E4"`
+- Documents are ignored too often, or used when they shouldn't be: lower or raise `--doc-min-score` (default 0.70)
+- It finds facts; it can't summarize a long document, because Gemma only sees those few passages
+- Scanned PDFs are pictures without text: run text recognition (OCR) on them first
+- Each robot has its own `documents` folder. **Anyone who can talk to the robot can ask about its
+  documents**, so don't put passwords or private papers there. The folder isn't saved in git
+- Turn it off: `py stt_server.py --no-documents`
+
+The server loads the embedding model itself, on the CPU. Don't leave that to LM Studio's automatic
+(JIT) loading: that can unload Gemma to make room.
+
 ### Settings you can change by voice
 
 Some settings can be changed just by asking: "Happy, speak a bit quieter", "Happy, wait longer
@@ -609,13 +643,12 @@ Windows only resumes from a hibernation file instead of starting (Restart always
 Panel → Power Options → *Choose what the power buttons do* → untick **Turn on fast startup**. The
 install script warns you if it's on.
 
-**Restart it** after you change `stt_server.py` or `personality.md`. Stopping the task can leave
-Python running, so the second command frees port 8000:
+**Restart it** after you change `stt_server.py` or `personality.md`: run this in the repo folder.
 ```powershell
-Stop-ScheduledTask -TaskName "Happy Brain"
-Get-NetTCPConnection -LocalPort 8000 -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess }
-Start-ScheduledTask -TaskName "Happy Brain"
+make restart
 ```
+Windows may ask for administrator rights, because the old server runs in the background session.
+It waits until the new server is ready, and shows an error if the old one is still running.
 
 **Change the Whisper model or language** for the autostart version with the `$WhisperModel` and
 `$Language` settings at the top of `start_happy.ps1`. Then restart as above. To change the voice,
@@ -785,6 +818,7 @@ speech-to-text/robots/
   happy/
     personality.md   its character (in git)
     memory.md        what it has learned from you (gitignored, made when it first learns something)
+    documents/       optional: files it can answer from (gitignored, Step 9)
     secrets.h        Wi-Fi, PC address, ROBOT_NAME, key for the firmware (gitignored)
     robot.json       optional: wake words, voice (12.3)
   furby/
