@@ -1,0 +1,226 @@
+# USB-C / battery switch interlock.
+# Edit values in the "Params" spreadsheet of the open UsbInterlock document, then re-run this macro.
+# (slider_pos updates live, without re-running.)
+# Modelling axes: x = right, y = up, z = out of the box wall; origin = USB port centre on wall surface.
+# Everything is finally turned so that FreeCAD's Front view is the view onto the box.
+import FreeCAD as App, Part
+from FreeCAD import Vector as V
+
+DEFAULTS = [
+    # name, value, note
+    ("slider_pos", 0.0, "LIVE: 0 = closed / battery ON ... 16 = open / battery OFF"),
+    ("knob_len", 2.95, "measured: knob size along its travel"),
+    ("knob_wid", 2.92, "measured: knob size across its travel"),
+    ("knob_travel", 2.24, "measured: knob movement ON to OFF"),
+    ("knob_h", 3.75, "measured: knob height above metal flange"),
+    ("knob_h_max", 4.0, "tallest knob the slider has room for"),
+    ("screw_pitch", 14.3, "measured: switch screw centre distance (slots allow +/-0.3)"),
+    ("flange_len", 19.5, "switch flange length (photo, rescaled to measured screw pitch)"),
+    ("flange_wid", 8.2, "switch flange width (at least as wide as measured body)"),
+    ("flange_t", 0.5, "switch flange thickness"),
+    ("body_len", 10.3, "hole for switch body, along (measured body 9.85)"),
+    ("body_wid", 8.6, "hole for switch body, across (measured body 8.16)"),
+    ("wall_t", 1.0, "box wall thickness (guess)"),
+    ("switch_x", 13.5, "switch centre, right of USB port centre"),
+    ("travel", 16.0, "slider travel"),
+    ("clr", 0.3, "knob clearance per side in cam"),
+    ("overdrive", -0.2, "groove pushes knob this far past its end stops; negative = stops short, so print/mounting error cannot jam the slider"),
+    ("detent", 0.3, "spring catch bite on slider ears; larger = firmer"),
+]
+doc = App.ActiveDocument
+if doc is None or doc.Name != "UsbInterlock":
+    doc = App.listDocuments().get("UsbInterlock") or App.newDocument("UsbInterlock")
+App.setActiveDocument(doc.Name)
+sh = doc.getObject("Params")
+if sh is None:
+    sh = doc.addObject("Spreadsheet::Sheet", "Params")
+    for i, (n, v, note) in enumerate(DEFAULTS, 1):
+        sh.set("A%d" % i, n); sh.set("B%d" % i, str(v)); sh.set("C%d" % i, note)
+        sh.setAlias("B%d" % i, n)
+    sh.setColumnWidth("A", 110); sh.setColumnWidth("C", 480)
+    doc.recompute()
+for n, val, note in DEFAULTS:                   # add parameters missing from an older spreadsheet
+    if sh.getCellFromAlias(n) is None:
+        i = 1
+        while sh.getContents("A%d" % i): i += 1
+        sh.set("A%d" % i, n); sh.set("B%d" % i, str(val)); sh.set("C%d" % i, note); sh.setAlias("B%d" % i, n)
+doc.recompute()
+P = {n: float(getattr(sh, n)) for n, _, _ in DEFAULTS}
+
+# ---- fixed layout ----
+S, Xs, t, c = P["travel"], P["switch_x"], P["knob_travel"], P["clr"]
+WX0, WX1, WY0, WY1 = -7.2, 7.2, -4.2, 5.4      # plug window (USB-C overmould max 12.35 x 6.5)
+FX0, FX1, FY = -13.5, 24.0, 11.5               # frame outline
+FLOOR = 1.2                                    # plastic under the switch flange
+ZF = FLOOR + P["flange_t"]                     # flange front
+ZB = 3.6                                       # base thickness
+ZS0 = ZB + 0.2                                 # slider plate back
+ZC = ZF + P["knob_h_max"] + 0.4                # cam groove ceiling
+ZS1 = ZC + 1.2                                 # slider front
+ZL0, ZL1 = ZS1 + 0.2, ZS1 + 1.7                # cover lip
+HS, HE = 7.0, 8.0                              # slider / ear half height
+AMP = t / 2 + c + P["overdrive"]               # groove centre offset: driving wall ends short of (overdrive < 0) or past the knob end stop
+BH = max(4.8, AMP + P["knob_len"] / 2 + c + 1.2)  # cam boss half height
+SX0 = -8.7                                     # shutter left edge, closed
+SX1 = Xs + P["knob_wid"] / 2 + c + 2.25        # slider right edge, closed
+EAR = 3.0
+RAMP0, RAMP1 = 1.0, 5.0                        # slider travel at which knob starts / finishes moving
+SP = P["screw_pitch"] / 2
+SCREWS = [(-11.2, 9.3), (-11.2, -9.3), (20.0, 9.3), (20.0, -9.3)]
+
+def box(x0, x1, y0, y1, z0, z1):
+    return Part.makeBox(x1 - x0, y1 - y0, z1 - z0, V(x0, y0, z0))
+def cyl(x, y, r, z0, z1):
+    return Part.makeCylinder(r, z1 - z0, V(x, y, z0))
+def slot(x, ya, yb, r, z0, z1):
+    return cyl(x, ya, r, z0, z1).fuse([cyl(x, yb, r, z0, z1), box(x - r, x + r, min(ya, yb), max(ya, yb), z0, z1)])
+def rbox(x0, x1, y0, y1, z0, z1, r):
+    b = box(x0, x1, y0, y1, z0, z1)
+    return b.makeFillet(r, [e for e in b.Edges if abs(e.tangentAt(e.FirstParameter).z) > .99])
+def hull(pts):
+    pts = sorted(set((round(a, 5), round(b, 5)) for a, b in pts))
+    def half(ps):
+        h = []
+        for p in ps:
+            while len(h) > 1 and (h[-1][0]-h[-2][0])*(p[1]-h[-2][1]) - (h[-1][1]-h[-2][1])*(p[0]-h[-2][0]) <= 0:
+                h.pop()
+            h.append(p)
+        return h[:-1]
+    return half(pts) + half(pts[::-1])
+def text(s, size, x, y, z, depth):
+    try:
+        faces = []
+        for ch in Part.makeWireString(s, "C:/Windows/Fonts/", "arialbd.ttf", size, 0):
+            if ch: faces.append(Part.makeFace(ch, "Part::FaceMakerBullseye"))
+        comp = Part.makeCompound(faces); bb = comp.BoundBox
+        comp.translate(V(x - bb.Center.x, y - bb.Center.y, z - depth))
+        return comp.extrude(V(0, 0, depth + .2))
+    except Exception as e:
+        App.Console.PrintWarning("text skipped: %s\n" % e); return None
+
+# ---- base ----
+base = rbox(FX0, FX1, -FY, FY, 0, ZB, 2)
+cuts = [box(WX0, WX1, WY0, WY1, -1, 9),
+        box(WX0 - .1, FX1 + 1, -BH - .2, BH + .2, ZF, 9),                                    # boss channel
+        box(Xs - P["flange_wid"]/2 - .3, Xs + P["flange_wid"]/2 + .3,
+            -P["flange_len"]/2 - .4, P["flange_len"]/2 + .4, FLOOR, 9),                      # flange pocket
+        box(Xs - P["body_wid"]/2, Xs + P["body_wid"]/2, -P["body_len"]/2, P["body_len"]/2, -1, 9),
+        slot(Xs, SP - .15, SP + .15, 1.15, -1, 9), slot(Xs, -SP - .15, -SP + .15, 1.15, -1, 9)]
+cuts += [cyl(x, y, 1.15, -1, 9) for x, y in SCREWS]
+on = text("ON", 1.9, (Xs + P["flange_wid"]/2 + .3 + 22) / 2, 0, ZF, .5)
+if on: cuts.append(on)
+base = base.cut(cuts).removeSplitter()
+
+# ---- slider (drawn closed) ----
+slider = box(SX0, SX1, -HS, HS, ZS0, ZS1)
+slider = slider.fuse([box(SX0, SX0 + EAR, -HE, HE, ZS0, ZS1),
+                      box(Xs - S - P["knob_wid"]/2 - 2*c - 1.2, SX1, -BH, BH, ZF + .3, ZS0 + .1)])
+hx, hy = P["knob_wid"] / 2 + c, P["knob_len"] / 2 + c
+def knob_y(p):
+    f = min(1, max(0, (p - RAMP0) / (RAMP1 - RAMP0)))
+    return t / 2 - f * t
+path = [(-c, AMP), (RAMP0, AMP), (RAMP1, -AMP), (S + c, -AMP)]
+cam = []
+for (pa, ya), (pb, yb) in zip(path, path[1:]):
+    pts = [(Xs - p + sx*hx, y + sy*hy) for p, y in ((pa, ya), (pb, yb)) for sx in (-1, 1) for sy in (-1, 1)]
+    h = hull(pts)
+    w = Part.makePolygon([V(a, b, ZF) for a, b in h + h[:1]])
+    cam.append(Part.Face(w).extrude(V(0, 0, ZC - ZF)))
+grip = box(1.0, 5.5, -4.5, 4.5, ZS1 - .1, ZS1 + 3.2)
+grip = grip.makeChamfer(.8, [e for e in grip.Edges if all(v.Z > ZS1 + 3 for v in e.Vertexes)])
+slider = slider.fuse(grip).cut(cam)
+marks = []
+usb = text("USB", 2.3, -3.4, 1.9, ZS1, .4)
+if usb: marks.append(usb)
+arrow = [(-6.4, -1.9), (-3.6, -1.9), (-3.6, -3.1), (-1.6, -1.5), (-3.6, .1), (-3.6, -1.1), (-6.4, -1.1)]
+marks.append(Part.Face(Part.makePolygon([V(a, b, ZS1 - .4) for a, b in arrow + arrow[:1]])).extrude(V(0, 0, 1)))
+slider = slider.cut(marks).removeSplitter()
+
+# ---- cover ----
+cover = rbox(FX0, FX1, -FY, FY, ZB, ZL1, 2)
+ccut = [box(SX0 - .2, FX1 + 1, -HS - .2, HS + .2, ZB - 1, ZL0),                 # slider way, open to the right
+        box(SX0 - .2, SX0 + EAR + S + .1, -HE - .2, HE + .2, ZB - 1, ZL0),      # ear track = end stops
+        box(WX0 - .3, 22, -5.6, 5.6, ZB, 30)]                                   # plug + grip opening
+ccut += [cyl(x, y, 1.15, 0, 30) for x, y in SCREWS]
+cover = cover.cut(ccut)
+# spring catches: two fingers per rail, rooted in the middle, tips click behind the slider ears
+XM = ((SX0 + EAR) + (SX0 + S)) / 2             # mid-point between both ear rest positions
+YT, FT, ZN = HE + .2, .8, 5.4                  # track wall, finger thickness, finger back edge
+PR = .2 + P["detent"]                          # bump height above track wall
+TIP = (XM - (SX0 + EAR)) - .1 + .2 / .57735    # bump start, measured from the middle
+RUN = PR / .57735
+def mir(shape, my, mx):
+    q = shape
+    if mx: q = q.mirror(V(XM, 0, 0), V(1, 0, 0))
+    if my: q = q.mirror(V(), V(0, 1, 0))
+    return q
+rel, bumps = [], []
+for my in (0, 1):
+    for mx in (0, 1):
+        a = XM - TIP - .15                     # finger tip
+        r = XM - .5                            # finger root
+        rel += [mir(q, my, mx) for q in (
+            box(a - .6, r, YT + FT, YT + FT + .7, ZB - 1, ZL1 + 1),      # slot behind finger
+            box(a - .6, a, YT - .6, YT + FT + .7, ZB - 1, ZL1 + 1),      # gap at tip
+            box(a - .6, r, YT - .6, YT, ZB - 1, ZL1 + 1),                # split from the lip
+            box(a - .6, r, YT - .6, YT + FT + .1, ZB - 1, ZN))]          # clear of the base
+        b0 = XM - TIP
+        w = [V(b0, YT + .1, ZN), V(b0, YT, ZN), V(b0 + RUN, YT - PR, ZN), V(b0 + RUN + .3, YT - PR, ZN),
+             V(b0 + 2*RUN + .3, YT, ZN), V(b0 + 2*RUN + .3, YT + .1, ZN)]
+        bumps.append(mir(Part.Face(Part.makePolygon(w + w[:1])).extrude(V(0, 0, ZL0 - ZN)), my, mx))
+cover = cover.cut(rel).fuse(bumps).removeSplitter()
+
+# ---- reference parts (not printed) ----
+opening = rbox(-6.6, 5.7, -3.0, 5.0, -5, 5, 3.9)
+wall = box(-30, 33, -14, 12.5, -P["wall_t"], 0).cut(
+    [opening, box(Xs - P["body_wid"]/2, Xs + P["body_wid"]/2, -P["body_len"]/2, P["body_len"]/2, -5, 5),
+     slot(Xs, SP - .15, SP + .15, 1.15, -5, 5), slot(Xs, -SP - .15, -SP + .15, 1.15, -5, 5)] + [cyl(x, y, 1.15, -5, 5) for x, y in SCREWS])
+def port(cx):
+    return rbox(cx-4.47, cx+4.47, -1.6, 1.6, -9.5, -2, 1.55).cut(rbox(cx-4.17, cx+4.17, -1.28, 1.28, -8.5, 0, 1.25))
+ports = Part.makeCompound([port(0), port(-11.5)])
+board = box(-27, 8, -3.2, -1.65, -40, -2.2)
+L2, W2 = P["flange_len"]/2, P["flange_wid"]/2
+fl = [(-W2, -4.5), (-1.6, -L2), (1.6, -L2), (W2, -4.5), (W2, 4.5), (1.6, L2), (-1.6, L2), (-W2, 4.5)]
+flange = Part.Face(Part.makePolygon([V(Xs+a, b, FLOOR) for a, b in fl + fl[:1]])).extrude(V(0, 0, P["flange_t"]))
+flange = flange.cut([box(Xs-P["knob_wid"]/2-.1, Xs+P["knob_wid"]/2+.1, -3.2, 3.2, 0, 9)] +
+                    [cyl(Xs, s*P["screw_pitch"]/2, 1.1, 0, 9) for s in (1, -1)])
+BW2, BL2 = P["body_wid"]/2 - .22, P["body_len"]/2 - .225   # real body, without clearance
+sbody = box(Xs - BW2, Xs + BW2, -BL2, BL2, -4.5, FLOOR).cut(box(Xs-P["knob_wid"]/2-.1, Xs+P["knob_wid"]/2+.1, -3.2, 3.2, 0, 9))
+switch = flange.fuse(sbody)
+knob = box(Xs - P["knob_wid"]/2, Xs + P["knob_wid"]/2, -P["knob_len"]/2, P["knob_len"]/2, .1, ZF + P["knob_h"])
+sw_screws = Part.makeCompound([cyl(Xs, s*P["screw_pitch"]/2, 1.0, -3, ZF).fuse(cyl(Xs, s*P["screw_pitch"]/2, 1.75, ZF, ZF+1.3)) for s in (1, -1)])
+cv_screws = Part.makeCompound([cyl(x, y, 1.0, -3.2, ZL1).fuse(cyl(x, y, 1.75, ZL1, ZL1+1.3)) for x, y in SCREWS])
+
+def put(name, shape, color, transp=0):
+    o = doc.getObject(name) or doc.addObject("Part::Feature", name)
+    s2 = shape.copy(); s2.rotate(V(), V(1, 0, 0), 90)
+    pl = o.Placement
+    o.Shape = Part.makeCompound([s2]) if s2.ShapeType != "Compound" else s2
+    if App.GuiUp:
+        o.ViewObject.ShapeColor = color; o.ViewObject.Transparency = transp
+    return o
+put("Ref_BoxWall", wall, (.75, .9, 1.0), 75)
+put("Ref_UsbPorts", ports, (.75, .75, .78))
+put("Ref_Board", board, (.1, .15, .2))
+put("Ref_Switch", switch, (.7, .75, .75))
+k = put("Ref_Knob", knob, (.05, .05, .05))
+put("Ref_SwitchScrews", sw_screws, (.55, .55, .5))
+put("Ref_CoverScrews", cv_screws, (.55, .55, .5))
+put("Print_Base", base, (.25, .45, .7))
+s = put("Print_Slider", slider, (.95, .45, .1))
+put("Print_Cover", cover, (.3, .32, .36), 0)
+s.setExpression("Placement.Base.x", "Params.slider_pos")
+k.setExpression("Placement.Base.z",
+    "Params.slider_pos < %g ? Params.knob_travel / 2 : (Params.slider_pos > %g ? -Params.knob_travel / 2 : "
+    "Params.knob_travel / 2 - (Params.slider_pos - %g) / %g * Params.knob_travel)" % (RAMP0, RAMP1, RAMP0, RAMP1 - RAMP0))
+doc.recompute()
+
+# ---- STL export in print orientation, next to the saved document ----
+import os, MeshPart
+if doc.FileName:
+    for name, shp, flip in (("base", base, False), ("slider", slider, False), ("cover", cover, True)):
+        q = shp.copy()
+        if flip: q.rotate(V(), V(1, 0, 0), 180)
+        bb = q.BoundBox; q.translate(V(-bb.XMin, -bb.YMin, -bb.ZMin))
+        MeshPart.meshFromShape(Shape=q, LinearDeflection=.03, AngularDeflection=.2).write(
+            os.path.join(os.path.dirname(doc.FileName), "interlock_%s.stl" % name))
