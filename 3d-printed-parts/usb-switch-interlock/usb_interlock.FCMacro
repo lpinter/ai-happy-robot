@@ -8,7 +8,7 @@ from FreeCAD import Vector as V
 
 DEFAULTS = [
     # name, value, note
-    ("slider_pos", 0.0, "LIVE: 0 = closed / battery ON ... 16 = open / battery OFF"),
+    ("slider_pos", 0.0, "LIVE: 0 = closed / battery ON ... travel = open / battery OFF"),
     ("knob_len", 2.95, "measured: knob size along its travel"),
     ("knob_wid", 2.92, "measured: knob size across its travel"),
     ("knob_travel", 2.24, "measured: knob movement ON to OFF"),
@@ -22,14 +22,16 @@ DEFAULTS = [
     ("body_wid", 8.6, "hole for switch body, across (measured body 8.16)"),
     ("wall_t", 1.0, "box wall thickness (guess)"),
     ("switch_x", 13.5, "switch centre, right of USB port centre"),
-    ("travel", 16.0, "slider travel"),
+    ("travel", 14.8, "slider travel"),
     ("clr", 0.3, "knob clearance per side in cam"),
     ("overdrive", -0.2, "groove pushes knob this far past its end stops; negative = stops short, so print/mounting error cannot jam the slider"),
     ("detent", 0.3, "spring catch bite on slider ears; larger = firmer"),
 ]
+def is_ours(q):                                # recognise the model by content: its internal name changes when reopened
+    return q is not None and q.getObject("Params") is not None and q.getObject("Print_Slider") is not None
 doc = App.ActiveDocument
-if doc is None or doc.Name != "UsbInterlock":
-    doc = App.listDocuments().get("UsbInterlock") or App.newDocument("UsbInterlock")
+if not is_ours(doc):
+    doc = next((q for q in App.listDocuments().values() if is_ours(q)), None) or App.newDocument("UsbInterlock")
 App.setActiveDocument(doc.Name)
 sh = doc.getObject("Params")
 if sh is None:
@@ -49,8 +51,9 @@ P = {n: float(getattr(sh, n)) for n, _, _ in DEFAULTS}
 
 # ---- fixed layout ----
 S, Xs, t, c = P["travel"], P["switch_x"], P["knob_travel"], P["clr"]
-WX0, WX1, WY0, WY1 = -7.2, 7.2, -4.2, 5.4      # plug window (USB-C overmould max 12.35 x 6.5)
-FX0, FX1, FY = -13.5, 24.0, 11.5               # frame outline
+WX1, WY0, WY1 = 7.2, -4.2, 5.4                 # plug window, open to the left (USB-C overmould max 12.35 x 6.5)
+LEFT_PORT = -11.5                              # second USB port: must stay reachable at any slider position
+FX0, FX1, FY = -9.7, 24.0, 11.5                # frame outline
 FLOOR = 1.2                                    # plastic under the switch flange
 ZF = FLOOR + P["flange_t"]                     # flange front
 ZB = 3.6                                       # base thickness
@@ -61,12 +64,13 @@ ZL0, ZL1 = ZS1 + 0.2, ZS1 + 1.7                # cover lip
 HS, HE = 7.0, 8.0                              # slider / ear half height
 AMP = t / 2 + c + P["overdrive"]               # groove centre offset: driving wall ends short of (overdrive < 0) or past the knob end stop
 BH = max(4.8, AMP + P["knob_len"] / 2 + c + 1.2)  # cam boss half height
-SX0 = -8.7                                     # shutter left edge, closed
+SX0 = -5.0                                     # shutter left edge, closed: covers the right plug (to -4.13), clears a left one (to -5.33)
+LX, LY = SX0 - .2, 6.5                         # left of LX nothing is closer than LY to the port centre line
 SX1 = Xs + P["knob_wid"] / 2 + c + 2.25        # slider right edge, closed
 EAR = 3.0
 RAMP0, RAMP1 = 1.0, 5.0                        # slider travel at which knob starts / finishes moving
 SP = P["screw_pitch"] / 2
-SCREWS = [(-11.2, 9.3), (-11.2, -9.3), (20.0, 9.3), (20.0, -9.3)]
+SCREWS = [(-7.4, 9.3), (-7.4, -9.3), (20.0, 9.3), (20.0, -9.3)]
 
 def box(x0, x1, y0, y1, z0, z1):
     return Part.makeBox(x1 - x0, y1 - y0, z1 - z0, V(x0, y0, z0))
@@ -100,14 +104,15 @@ def text(s, size, x, y, z, depth):
 
 # ---- base ----
 base = rbox(FX0, FX1, -FY, FY, 0, ZB, 2)
-cuts = [box(WX0, WX1, WY0, WY1, -1, 9),
-        box(WX0 - .1, FX1 + 1, -BH - .2, BH + .2, ZF, 9),                                    # boss channel
+cuts = [box(LX - .1, WX1, WY0, WY1, -1, 9),
+        box(FX0 - 1, LX, -LY, LY, -1, 9),                                                    # free space for the left port
+        box(LX - .1, FX1 + 1, -BH - .2, BH + .2, ZF, 9),                                    # boss channel
         box(Xs - P["flange_wid"]/2 - .3, Xs + P["flange_wid"]/2 + .3,
             -P["flange_len"]/2 - .4, P["flange_len"]/2 + .4, FLOOR, 9),                      # flange pocket
         box(Xs - P["body_wid"]/2, Xs + P["body_wid"]/2, -P["body_len"]/2, P["body_len"]/2, -1, 9),
         slot(Xs, SP - .15, SP + .15, 1.15, -1, 9), slot(Xs, -SP - .15, -SP + .15, 1.15, -1, 9)]
 cuts += [cyl(x, y, 1.15, -1, 9) for x, y in SCREWS]
-on = text("ON", 1.9, (Xs + P["flange_wid"]/2 + .3 + 22) / 2, 0, ZF, .5)
+on = text("ON", 1.5, (Xs + P["flange_wid"]/2 + .3 + 5.5 + S + .5) / 2, 0, ZF, .5)
 if on: cuts.append(on)
 base = base.cut(cuts).removeSplitter()
 
@@ -130,9 +135,9 @@ grip = box(1.0, 5.5, -4.5, 4.5, ZS1 - .1, ZS1 + 3.2)
 grip = grip.makeChamfer(.8, [e for e in grip.Edges if all(v.Z > ZS1 + 3 for v in e.Vertexes)])
 slider = slider.fuse(grip).cut(cam)
 marks = []
-usb = text("USB", 2.3, -3.4, 1.9, ZS1, .4)
+usb = text("USB", 1.8, -2.0, 1.9, ZS1, .4)
 if usb: marks.append(usb)
-arrow = [(-6.4, -1.9), (-3.6, -1.9), (-3.6, -3.1), (-1.6, -1.5), (-3.6, .1), (-3.6, -1.1), (-6.4, -1.1)]
+arrow = [(-4.4, -1.9), (-1.6, -1.9), (-1.6, -3.1), (.4, -1.5), (-1.6, .1), (-1.6, -1.1), (-4.4, -1.1)]
 marks.append(Part.Face(Part.makePolygon([V(a, b, ZS1 - .4) for a, b in arrow + arrow[:1]])).extrude(V(0, 0, 1)))
 slider = slider.cut(marks).removeSplitter()
 
@@ -140,7 +145,8 @@ slider = slider.cut(marks).removeSplitter()
 cover = rbox(FX0, FX1, -FY, FY, ZB, ZL1, 2)
 ccut = [box(SX0 - .2, FX1 + 1, -HS - .2, HS + .2, ZB - 1, ZL0),                 # slider way, open to the right
         box(SX0 - .2, SX0 + EAR + S + .1, -HE - .2, HE + .2, ZB - 1, ZL0),      # ear track = end stops
-        box(WX0 - .3, 22, -5.6, 5.6, ZB, 30)]                                   # plug + grip opening
+        box(LX - .1, 5.5 + S + .5, -5.6, 5.6, ZB, 30),                          # plug + grip opening
+        box(FX0 - 1, LX, -LY, LY, ZB - 1, 30)]                                  # free space for the left port
 ccut += [cyl(x, y, 1.15, 0, 30) for x, y in SCREWS]
 cover = cover.cut(ccut)
 # spring catches: two fingers per rail, rooted in the middle, tips click behind the slider ears
@@ -171,13 +177,13 @@ for my in (0, 1):
 cover = cover.cut(rel).fuse(bumps).removeSplitter()
 
 # ---- reference parts (not printed) ----
-opening = rbox(-6.6, 5.7, -3.0, 5.0, -5, 5, 3.9)
+opening = rbox(-6.6, 5.7, -3.0, 5.0, -5, 5, 3.9).fuse(rbox(LEFT_PORT - 6.7, LEFT_PORT + 6.7, -3.6, 3.6, -5, 5, 3.4))   # left hole still to be cut
 wall = box(-30, 33, -14, 12.5, -P["wall_t"], 0).cut(
     [opening, box(Xs - P["body_wid"]/2, Xs + P["body_wid"]/2, -P["body_len"]/2, P["body_len"]/2, -5, 5),
      slot(Xs, SP - .15, SP + .15, 1.15, -5, 5), slot(Xs, -SP - .15, -SP + .15, 1.15, -5, 5)] + [cyl(x, y, 1.15, -5, 5) for x, y in SCREWS])
 def port(cx):
     return rbox(cx-4.47, cx+4.47, -1.6, 1.6, -9.5, -2, 1.55).cut(rbox(cx-4.17, cx+4.17, -1.28, 1.28, -8.5, 0, 1.25))
-ports = Part.makeCompound([port(0), port(-11.5)])
+ports = Part.makeCompound([port(0), port(LEFT_PORT)])
 board = box(-27, 8, -3.2, -1.65, -40, -2.2)
 L2, W2 = P["flange_len"]/2, P["flange_wid"]/2
 fl = [(-W2, -4.5), (-1.6, -L2), (1.6, -L2), (W2, -4.5), (W2, 4.5), (1.6, L2), (-1.6, L2), (-W2, 4.5)]
