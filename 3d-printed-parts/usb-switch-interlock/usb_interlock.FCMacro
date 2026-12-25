@@ -51,9 +51,9 @@ P = {n: float(getattr(sh, n)) for n, _, _ in DEFAULTS}
 
 # ---- fixed layout ----
 S, Xs, t, c = P["travel"], P["switch_x"], P["knob_travel"], P["clr"]
-WX1, WY0, WY1 = 7.2, -4.2, 5.4                 # plug window, open to the left (USB-C overmould max 12.35 x 6.5)
+WX1, WY0, WY1 = 7.2, -4.2, 5.4                 # right plug window, joined to the left port window (USB-C overmould max 12.35 x 6.5)
 LEFT_PORT = -11.5                              # second USB port: must stay reachable at any slider position
-FX0, FX1, FY = -9.7, 24.0, 11.5                # frame outline
+FX0, FX1, FY = -23.0, 24.0, 11.5               # frame outline
 FLOOR = 1.2                                    # plastic under the switch flange
 ZF = FLOOR + P["flange_t"]                     # flange front
 ZB = 3.6                                       # base thickness
@@ -65,12 +65,12 @@ HS, HE = 7.0, 8.0                              # slider / ear half height
 AMP = t / 2 + c + P["overdrive"]               # groove centre offset: driving wall ends short of (overdrive < 0) or past the knob end stop
 BH = max(4.8, AMP + P["knob_len"] / 2 + c + 1.2)  # cam boss half height
 SX0 = -5.0                                     # shutter left edge, closed: covers the right plug (to -4.13), clears a left one (to -5.33)
-LX, LY = SX0 - .2, 6.5                         # left of LX nothing is closer than LY to the port centre line
+LX, LY, WL = SX0 - .2, 6.5, -19.0              # left port window: from WL to LX, half height LY
 SX1 = Xs + P["knob_wid"] / 2 + c + 2.25        # slider right edge, closed
 EAR = 3.0
 RAMP0, RAMP1 = 1.0, 5.0                        # slider travel at which knob starts / finishes moving
 SP = P["screw_pitch"] / 2
-SCREWS = [(-7.4, 9.3), (-7.4, -9.3), (20.0, 9.3), (20.0, -9.3)]
+SCREWS = [(-20.0, 9.3), (-20.0, -9.3), (-7.4, 9.3), (-7.4, -9.3), (20.0, 9.3), (20.0, -9.3)]
 
 def box(x0, x1, y0, y1, z0, z1):
     return Part.makeBox(x1 - x0, y1 - y0, z1 - z0, V(x0, y0, z0))
@@ -81,6 +81,8 @@ def slot(x, ya, yb, r, z0, z1):
 def rbox(x0, x1, y0, y1, z0, z1, r):
     b = box(x0, x1, y0, y1, z0, z1)
     return b.makeFillet(r, [e for e in b.Edges if abs(e.tangentAt(e.FirstParameter).z) > .99])
+def left_window(z0, z1):                         # rounded at the closed left end
+    return rbox(WL, LX, -LY, LY, z0, z1, 2).fuse(box(WL + 3, LX, -LY, LY, z0, z1))
 def hull(pts):
     pts = sorted(set((round(a, 5), round(b, 5)) for a, b in pts))
     def half(ps):
@@ -105,7 +107,7 @@ def text(s, size, x, y, z, depth):
 # ---- base ----
 base = rbox(FX0, FX1, -FY, FY, 0, ZB, 2)
 cuts = [box(LX - .1, WX1, WY0, WY1, -1, 9),
-        box(FX0 - 1, LX, -LY, LY, -1, 9),                                                    # free space for the left port
+        left_window(-1, 9),                                                    # free space for the left port
         box(LX - .1, FX1 + 1, -BH - .2, BH + .2, ZF, 9),                                    # boss channel
         box(Xs - P["flange_wid"]/2 - .3, Xs + P["flange_wid"]/2 + .3,
             -P["flange_len"]/2 - .4, P["flange_len"]/2 + .4, FLOOR, 9),                      # flange pocket
@@ -146,7 +148,7 @@ cover = rbox(FX0, FX1, -FY, FY, ZB, ZL1, 2)
 ccut = [box(SX0 - .2, FX1 + 1, -HS - .2, HS + .2, ZB - 1, ZL0),                 # slider way, open to the right
         box(SX0 - .2, SX0 + EAR + S + .1, -HE - .2, HE + .2, ZB - 1, ZL0),      # ear track = end stops
         box(LX - .1, 5.5 + S + .5, -5.6, 5.6, ZB, 30),                          # plug + grip opening
-        box(FX0 - 1, LX, -LY, LY, ZB - 1, 30)]                                  # free space for the left port
+        left_window(ZB - 1, 30)]                                  # free space for the left port
 ccut += [cyl(x, y, 1.15, 0, 30) for x, y in SCREWS]
 cover = cover.cut(ccut)
 # spring catches: two fingers per rail, rooted in the middle, tips click behind the slider ears
