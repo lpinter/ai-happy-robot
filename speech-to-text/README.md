@@ -524,6 +524,9 @@ If nothing fits, Happy answers as usual. When it uses them, the log shows a `doc
 
 - See the files, and any that couldn't be read: `make check-documents` in the repo folder
 - See what a question finds: `make check-documents happy Q="dishwasher error E4"`
+- Answer from the AFM & SAG-AFTRA Fund's website: `make import-fund-website` saves its public pages in
+  `robots/happy/documents/AFM SAG-AFTRA Fund/` (run it again to bring them up to date). It needs Edge or
+  Chrome, because the site builds its pages with JavaScript
 - Documents are ignored too often, or used when they shouldn't be: lower or raise `--doc-min-score` (default 0.70)
 - It finds facts; it can't summarize a long document, because Gemma only sees those few passages
 - Scanned PDFs are pictures without text: run text recognition (OCR) on them first

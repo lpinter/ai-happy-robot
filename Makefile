@@ -1,4 +1,4 @@
-.PHONY: list create-scheduled-task restart stop-server start-server check-server check-documents upload serial robots create-robot
+.PHONY: list create-scheduled-task restart stop-server start-server check-server check-documents import-fund-website upload serial robots create-robot
 
 # Plain "make" runs "make list".
 .DEFAULT_GOAL := list
@@ -14,6 +14,7 @@ list:
 	@echo "  make check-server                  Call the server health endpoint on localhost:8000"
 	@echo "  make check-documents [robot]       Show the documents the robots can answer from"
 	@echo "                                       options: Q=\"question\"  (shows the passages it finds)"
+	@echo "  make import-fund-website [robot]   Import afmsagaftrafund.org into a robot's documents (default: happy)"
 	@echo "  make create-scheduled-task         Create or replace the Happy Brain autostart task (asks for admin via UAC)"
 	@echo "  make upload <robot>                Compile and upload a robot's firmware (ESP32-S3)"
 	@echo "                                       options: PORT=$(PORT) BAUD=$(BAUD)  (FQBN is also overridable)"
@@ -66,6 +67,11 @@ check-server:
 # make check-documents / make check-documents happy / make check-documents happy Q="how do I charge the battery"
 check-documents:
 	@powershell -NoProfile -ExecutionPolicy Bypass -File tools/check_documents.ps1 -Robot "$(ROBOT)" -Question "$(Q)"
+
+# Import the public pages of afmsagaftrafund.org into a robot's documents (again = refresh them):
+# make import-fund-website / make import-fund-website furby
+import-fund-website:
+	@powershell -NoProfile -ExecutionPolicy Bypass -File tools/import_fund_website.ps1 -Robot "$(or $(ROBOT),happy)"
 
 BAUD   ?= 115200
 
