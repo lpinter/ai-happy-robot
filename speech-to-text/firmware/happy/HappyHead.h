@@ -12,3 +12,4 @@ void headLevel();
 void headLookDone();
 void queueHeadMoves(const String& moves);
 void finishHeadMoves();
+bool headMovingBig();               // a servo is on a big move (or was until ~300 ms ago): it's loud

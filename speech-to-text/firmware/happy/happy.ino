@@ -87,6 +87,7 @@ class HappyBody : public RobotBody {
   void  lookDone() override { headLookDone(); }
   void  gesture(const String& moves) override { if (canTurnHead()) queueHeadMoves(moves); }
   void  finishGesture() override { finishHeadMoves(); }
+  bool  motorsBusy() override { return canTurnHead() && headMovingBig(); }
 
   void heard(const String& text, bool forMe) override { displayHeard(text, forMe); }
   void addressed() override { displayAddressed(); }

@@ -36,6 +36,9 @@ class RobotBody {
   // Moves the AI asked for, played while speaking: "left,right,up,down,tilt left,tilt right,center,shake,nod"
   virtual void  gesture(const String& moves) {}
   virtual void  finishGesture() {}                   // the answer is over: finish the movement (wait at most 10 s)
+  // Motors making a big move right now (asked while speaking): their noise mustn't count as someone
+  // talking, so then only a touch interrupts, not a voice.
+  virtual bool  motorsBusy() { return false; }
 
   // --- display
   virtual void heard(const String& text, bool forMe) {}   // what Whisper heard; forMe = taken as a prompt

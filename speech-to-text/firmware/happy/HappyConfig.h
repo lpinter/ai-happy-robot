@@ -50,7 +50,7 @@ const bool USE_SERVOS = true;    // false = no servos connected, BOOT push-to-ta
 const int  PIN_SERVOS[] = {45, 46, 0};
 const int  NUM_SERVOS   = sizeof(PIN_SERVOS) / sizeof(PIN_SERVOS[0]);
 // Start-up ("home") angle of each servo, same order as PIN_SERVOS. 90 = middle.
-const int  SERVO_HOME[] = {85, 100, 80};
+const int  SERVO_HOME[] = {85, 90, 80};
 // true = keep sending the pulse so the servo actively holds its angle (it can buzz/jitter
 // under load); false = stop the pulse once it has arrived, so it goes quiet and is held
 // only by its gears' friction.
@@ -59,7 +59,7 @@ const bool SERVO_HOLD[] = {false, false, false};
 // these, whatever NECK_RANGE or a head move asks for. Servo 2's up end (the max) stops short
 // of where the head hits the frame.
 const float SERVO_MIN[] = {0, 0, 0};
-const float SERVO_MAX[] = {180, 150, 180};
+const float SERVO_MAX[] = {180, 180, 180};
 // All directions are from the viewpoint of the robot
 // Servo 1 - right (0) to left (180) 
 // Servo 2 - down (0) and up (180)
@@ -68,7 +68,7 @@ const float SERVO_MAX[] = {180, 150, 180};
 // Neck animation (see neckTask). The head moves only while Happy thinks or speaks; any other
 // time (waiting, listening) it stops where it is and the pulses stop (unless SERVO_HOLD).
 const bool  ANIMATE_NECK = true;     // false = the servos go home at start-up and stay there
-const float NECK_RANGE[] = {180, 60, 180};  // how far (degrees) each servo may move away from home, either way
+const float NECK_RANGE[] = {180, 180, 180};  // how far (degrees) each servo may move away from home, either way
 const float SPEAK_SWAY   = 1.0f;     // gentle sway while speaking: 0 = none, 1 = normal, 2 = twice as much
 const float SPEAK_NOD    = 8.0f;     // how strongly the head nods with the speech (0 = no nodding)
 const float MAX_SPEED    = 60.0f;    // degrees per second, never faster (gentler on the power supply too)
@@ -77,5 +77,5 @@ const float MAX_SPEED    = 60.0f;    // degrees per second, never faster (gentle
 // your head"): the server sends them in X-Robot-Head, e.g. "left,up,tilt left,center", and neckTask
 // plays them on servo 1 (left/right), servo 2 (up/down) and servo 3 (tilt) while Happy speaks.
 const float HEAD_TURN = 90.0f;       // degrees for "left" / "right"           (stays within NECK_RANGE[0])
-const float HEAD_LIFT = NECK_RANGE[1];  // degrees for "up" / "down": as far as servo 2 may go (also capped by SERVO_MIN[1] / SERVO_MAX[1])
+const float HEAD_LIFT = 90.0f;  // degrees for "up" / "down": as far as servo 2 may go (also capped by SERVO_MIN[1] / SERVO_MAX[1])
 const float HEAD_TILT = 45.0f;       // degrees for "tilt left" / "tilt right" (stays within NECK_RANGE[2])

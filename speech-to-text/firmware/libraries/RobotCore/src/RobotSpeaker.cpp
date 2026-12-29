@@ -87,12 +87,15 @@ bool playReply(size_t bytes) {
     }
     if (outRecent >= PAUSE_OUT_LEVEL) holdArmed = true;
     const float bargeFloor = levelStartAt() * BARGE_FLOOR;
+    // the motors are on a big move: the mics hear their whine (in a quiet room several times the level
+    // that wakes the robot), so nothing heard now is a voice, nor its echo; a touch still stops it
+    const bool motors = robotBody->motorsBusy();
     float level;
     while (micLevelAt(seen, level)) {
       // 3. louder than the echo
       float limit = max(bargeFloor, echoGain * out * robotConfig.bargeMargin);
-      bool voice = level > limit;
-      if (!voice && out > 300) {   // learn the echo (only while the robot is clearly playing something)
+      bool voice = !motors && level > limit;
+      if (!motors && !voice && out > 300) {   // learn the echo (only while the robot is clearly playing something)
         float r = level / out;     // up quickly, down slowly: echoGain stays near the loud end of the echo
         echoGain += (r - echoGain) * (r > echoGain ? 0.05f : ECHO_LEARN_DOWN);
       }
@@ -104,7 +107,7 @@ bool playReply(size_t bytes) {
         run = miss = 0;
       }
       // 2. a voice in the robot's pause: hold and listen
-      bool loud = level > bargeFloor;
+      bool loud = !motors && level > bargeFloor;
       if (holding) {
         holdBlocks++;
         if (loud) holdVoice++;
@@ -124,9 +127,9 @@ bool playReply(size_t bytes) {
         pauseVoice = 0;
       }
       if (SHOW_BARGE && millis() - lastShow > 500) {
-        Serial.printf("speaking: mic %5.0f   playing %5.0f   echo gain %.2f   needs %5.0f%s\n",
+        Serial.printf("speaking: mic %5.0f   playing %5.0f   echo gain %.2f   needs %5.0f%s%s\n",
                       level, out, echoGain, outRecent < PAUSE_OUT_LEVEL ? bargeFloor : limit,
-                      outRecent < PAUSE_OUT_LEVEL ? "   (pause)" : "");
+                      outRecent < PAUSE_OUT_LEVEL ? "   (pause)" : "", motors ? "   (motors: not listening)" : "");
         lastShow = millis();
       }
       seen++;

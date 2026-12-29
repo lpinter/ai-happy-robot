@@ -17,6 +17,9 @@ volatile bool  neckLooking = false;
 volatile float lookPan = 0;
 volatile float lookNod = 0;
 volatile bool  neckArrived = false;
+// a servo is more than BIG_MOVE_DEG from its goal (written by neckTask): it whines, which the mics hear
+volatile unsigned long bigMoveUntil = 0;
+const float BIG_MOVE_DEG = 3.0f;
 
 struct HeadStep { float pan, nod, roll; uint16_t ms; float k; };   // where to look, for how long, how quickly
 const int MAX_HEAD_STEPS = 32;
@@ -62,6 +65,13 @@ void queueHeadMoves(const String& moves) {
   if (n == 0) return;
   const HeadStep& end = s[n - 1];
   if (end.pan != 0 || end.nod != 0 || end.roll != 0) s[n - 1].ms += 1500;   // left looking somewhere: stay a bit longer
+  // what each step asks of the servos, in servo degrees (after NECK_RANGE and SERVO_MIN / SERVO_MAX)
+  for (int i = 0; i < n; i++) {
+    float want[3] = {s[i].pan, s[i].nod, s[i].roll}, deg[3];
+    for (int j = 0; j < NUM_SERVOS; j++)
+      deg[j] = constrain(SERVO_HOME[j] + constrain(want[j], -NECK_RANGE[j], NECK_RANGE[j]), SERVO_MIN[j], SERVO_MAX[j]);
+    Serial.printf("Head step %d: servos %.0f / %.0f / %.0f deg for %u ms\n", i + 1, deg[0], deg[1], deg[2], s[i].ms);
+  }
   portENTER_CRITICAL(&headMux);
   memcpy(headSteps, s, n * sizeof(HeadStep));
   headCount = n;
@@ -211,6 +221,7 @@ void neckTask(void*) {
       }
       float goal = SERVO_HOME[i] + constrain(off, -NECK_RANGE[i], NECK_RANGE[i]);
       goal = constrain(goal, SERVO_MIN[i], SERVO_MAX[i]);
+      if (fabsf(goal - pos[i]) > BIG_MOVE_DEG) bigMoveUntil = now + 300;   // + the whine dying away
       mid[i] += (goal - mid[i]) * ki;
       pos[i] += constrain((mid[i] - pos[i]) * ki * 1.5f, -maxStep, maxStep);
       servoWriteF(PIN_SERVOS[i], pos[i]);
@@ -248,3 +259,5 @@ void headLevel() {
 }
 
 void headLookDone() { neckLooking = false; }   // back to moving only while thinking or speaking
+
+bool headMovingBig() { return (long)(bigMoveUntil - millis()) > 0; }
