@@ -50,7 +50,7 @@ const bool USE_SERVOS = true;    // false = no servos connected, BOOT push-to-ta
 const int  PIN_SERVOS[] = {45, 46, 0};
 const int  NUM_SERVOS   = sizeof(PIN_SERVOS) / sizeof(PIN_SERVOS[0]);
 // Start-up ("home") angle of each servo, same order as PIN_SERVOS. 90 = middle.
-const int  SERVO_HOME[] = {85, 90, 80};
+const int  SERVO_HOME[] = {85, 100, 80};
 // true = keep sending the pulse so the servo actively holds its angle (it can buzz/jitter
 // under load); false = stop the pulse once it has arrived, so it goes quiet and is held
 // only by its gears' friction.

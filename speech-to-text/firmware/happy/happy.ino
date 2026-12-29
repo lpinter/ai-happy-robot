@@ -100,7 +100,7 @@ class HappyBody : public RobotBody {
   void problemGone() override { displayProblemGone(); }
   void micLevel(float level) override { displayMicLevel(level); }
   bool showsPreview() override { return SHOW_FACE; }
-  void preview(const camera_fb_t* photo, int percent) override { displayPreview(photo, percent); }
+  bool preview(const camera_fb_t* photo, int percent) override { return displayPreview(photo, percent); }
 };
 
 HappyBody body;

@@ -56,7 +56,8 @@ class RobotBody {
 
   // --- camera preview
   virtual bool showsPreview() { return false; }           // can show what the camera sees
-  virtual void preview(const camera_fb_t* photo, int percent) {}   // percent = how close the photo is
+  // percent = how close the photo is. false = the frame couldn't be decoded (a garbled JPEG: take another)
+  virtual bool preview(const camera_fb_t* photo, int percent) { return true; }
 };
 
 extern RobotBody* robotBody;      // this robot's, set by robotSetup()

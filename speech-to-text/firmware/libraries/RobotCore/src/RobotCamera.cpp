@@ -13,6 +13,21 @@ volatile bool previewThinking = false;  // the photo is taken and the PC is look
                                         // up until the robot speaks
 volatile bool previewAround = false;    // "look around" instead of "what do you see?"
 
+const int GARBLED_RETRIES = 3;          // a photo the display can't decode is taken again this many times
+
+// The next frame, shown on the display (percent = the bar under it). A frame the display can't decode
+// (garbled on its way down the camera cable) is thrown away and the next one taken, up to
+// GARBLED_RETRIES times. nullptr = no frame. Give it back with esp_camera_fb_return().
+static camera_fb_t* nextShownFrame(int percent) {
+  for (int tries = 0;; tries++) {
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (!fb || !robotBody->showsPreview() || robotBody->preview(fb, percent) || tries >= GARBLED_RETRIES)
+      return fb;
+    Serial.println("Camera: garbled frame, taking another");
+    esp_camera_fb_return(fb);
+  }
+}
+
 bool cameraOn() {
   camera_config_t c = {};
   c.pin_pwdn = -1;
@@ -69,15 +84,12 @@ camera_fb_t* snapPhoto(int previewMs) {
     if (robotBody->showsPreview()) robotBody->preview(fb, gone * 100 / previewMs);
     esp_camera_fb_return(fb);
   }
-  camera_fb_t* fb = esp_camera_fb_get();
+  camera_fb_t* fb = nextShownFrame(100);        // the photo itself, with the full bar
   if (!fb) {
     Serial.println("Camera: no frame");
     return nullptr;
   }
-  if (robotBody->showsPreview()) {
-    robotBody->preview(fb, 100);                // the photo itself, with the full bar
-    delay(700);                          // long enough to see it
-  }
+  if (robotBody->showsPreview()) delay(700);    // long enough to see it
   return fb;
 }
 
@@ -90,13 +102,12 @@ camera_fb_t* snapNow(int dropFrames, int percent) {
     if (!old) break;
     esp_camera_fb_return(old);
   }
-  camera_fb_t* fb = esp_camera_fb_get();
+  camera_fb_t* fb = nextShownFrame(percent);    // stays up while the head turns to the next spot
   if (!fb) {
     Serial.println("Camera: no frame");
     return nullptr;
   }
   if (robotBody->showsPreview()) {
-    robotBody->preview(fb, percent);            // stays up while the head turns to the next spot
     previewThinking = false;
     robotState = STATE_PHOTO;
   }

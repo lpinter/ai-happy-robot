@@ -800,14 +800,18 @@ void drawSettingsScreen() {
 }
 
 // Shrinks a 640x480 camera JPEG into previewImg for the display: decoded at 1/4 size (160x120),
-// then every 5th pixel left out (128x96). percent = how full the bar under it is.
-void displayPreview(const camera_fb_t* photo, int percent) {
+// then every 5th pixel left out (128x96). percent = how full the bar under it is. false = the JPEG
+// couldn't be decoded (garbled by the camera cable): the display keeps the frame from before.
+bool displayPreview(const camera_fb_t* photo, int percent) {
   static uint16_t* small = nullptr;      // the 160x120 decoded frame (PSRAM, kept for the next time)
   const int SW = 160, SH = 120;
   if (!small) small = (uint16_t*)ps_malloc(SW * SH * sizeof(uint16_t));
-  if (!previewImg) previewImg = (uint16_t*)ps_malloc(PREVIEW_W * PREVIEW_H * sizeof(uint16_t));
+  if (!previewImg) {
+    // black until the first frame is decoded: fresh PSRAM is random, and shows as a scrambled picture
+    previewImg = (uint16_t*)ps_calloc(PREVIEW_W * PREVIEW_H, sizeof(uint16_t));
+  }
   if (!previewLock) previewLock = xSemaphoreCreateMutex();
-  if (!small || !previewImg || !previewLock) return;
+  if (!small || !previewImg || !previewLock) return true;   // no preview, but the photo may be fine
   esp_jpeg_image_cfg_t cfg = {};
   cfg.indata = photo->buf;
   cfg.indata_size = photo->len;
@@ -816,8 +820,12 @@ void displayPreview(const camera_fb_t* photo, int percent) {
   cfg.out_format = JPEG_IMAGE_FORMAT_RGB565;
   cfg.out_scale = JPEG_IMAGE_SCALE_1_4;
   cfg.flags.swap_color_bytes = 1;        // big-endian, the way the display takes it
-  esp_jpeg_image_output_t out;
-  if (esp_jpeg_decode(&cfg, &out) == ESP_OK && out.width == SW && out.height == SH) {
+  esp_jpeg_image_output_t out = {};
+  esp_err_t err = esp_jpeg_decode(&cfg, &out);
+  bool ok = err == ESP_OK && out.width == SW && out.height == SH;
+  if (!ok) Serial.printf("Camera: frame can't be decoded (%s, %ux%u, %u bytes)\n",
+                         esp_err_to_name(err), out.width, out.height, (unsigned)photo->len);
+  if (ok) {
     xSemaphoreTake(previewLock, portMAX_DELAY);
     for (int y = 0; y < PREVIEW_H; y++) {
       const uint16_t* row = small + (y * SH / PREVIEW_H) * SW;
@@ -830,6 +838,7 @@ void displayPreview(const camera_fb_t* photo, int percent) {
     previewSeq++;
   }
   previewPercent = percent;
+  return ok;
 }
 
 // For the level bars: faceTask takes the loudest block every 1/10 s.
