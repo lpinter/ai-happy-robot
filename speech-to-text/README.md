@@ -349,8 +349,10 @@ Happy keeps listening while it thinks and speaks:
   own voice reaches the mics far louder than yours, so it can't hear you then. But the server
   leaves a short pause after every sentence, and in that pause it can. When it hears a voice there,
   it holds its speech for 0.4 s and listens: still talking means it stops, just a noise means it
-  goes on. Set `SHOW_BARGE = true` to see the levels while Happy speaks, or `BARGE_IN = false` to
-  turn interrupting off.
+  goes on. If the sound then turns out to be too short to be speech (under 0.3 s of voice in
+  0.8 s: a servo settling, the room's echo), it goes on speaking where it stopped (`Only a noise - going on.`).
+  Set `SHOW_BARGE = true` to see the levels while Happy speaks, or `BARGE_IN = false` to turn
+  interrupting off.
 - **Head pat:** with the copper touch pad connected (GPIO 3, see `touch_test`) and
   `USE_TOUCH = true`, a pat on the head stops Happy at once and it listens (`Touched - listening.`).
 

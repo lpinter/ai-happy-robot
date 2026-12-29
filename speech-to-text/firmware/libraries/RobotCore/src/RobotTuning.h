@@ -77,6 +77,8 @@ const float PAUSE_OUT_LEVEL = 150;  // the robot's playback below this (for ~240
 const int   PAUSE_START_MS  = 48;   // this much voice in a pause makes the robot hold its speech and listen...
 const int   PAUSE_HOLD_MS   = 400;  // ...for this long, with the speaker quiet...
 const float PAUSE_VOICE_SHARE = 0.35f; // ...and if this share of it was loud, it stops (else goes on)
+const int   CONFIRM_MS = 800;       // after stopping, less than MIN_SPEECH_MS of voice in this much (from
+                                    // where the sound started) = only a noise, and it goes on speaking
 const float ECHO_GAIN_START = 6.0f; // the first guess of echo loudness / playback loudness: on purpose far too
                                     // high, so right after start-up only a loud voice interrupts. It then sinks
                                     // to the real echo while the robot speaks (after about 5 s of talking)

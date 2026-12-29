@@ -17,9 +17,30 @@ void ampBegin() {
   }
 }
 
+// After the robot stopped for a sound that started at mic block `from`: is it a voice? Looks at the
+// CONFIRM_MS from there (waiting for it to arrive) without taking it out of the buffer. A voice = at
+// least MIN_SPEECH_MS of it above the level that ends a recording, as listenForSpeech counts it;
+// shorter is a noise listenForSpeech would ignore anyway.
+static bool voiceFollows(uint32_t from) {
+  const int need = max(1, MIN_SPEECH_MS / BLOCK_MS);
+  const uint32_t end = from + CONFIRM_MS / BLOCK_MS;
+  const float endLevel = levelEndAt();
+  int voiced = 0;
+  float level, smooth = 0;
+  for (uint32_t i = from; (int32_t)(end - i) > 0; i++) {
+    while ((int32_t)(micNow() - i) <= 0) delay(2);   // not recorded yet
+    if (!micLevelAt(i, level)) continue;             // no longer in the buffer
+    smooth += (level - smooth) * 0.5f;               // ~30 ms smoothing, like listenForSpeech
+    if (smooth > endLevel && ++voiced >= need) return true;
+  }
+  if (SHOW_BARGE) Serial.printf("Only %d ms of voice in %d ms.\n", voiced * BLOCK_MS, CONFIRM_MS);
+  return false;
+}
+
 // Plays the answer in `reply`. Returns true if you interrupted it: then the buffer starts just
-// before your voice (or at the touch), for listenForSpeech. Otherwise everything heard while
-// the robot spoke (its own echo) is thrown away, and ECHO_FLUSH_MS more.
+// before your voice (or at the touch), for listenForSpeech. An interruption with too little voice
+// after it was only a noise: the robot goes on speaking. Otherwise everything heard while the robot
+// spoke (its own echo) is thrown away, and ECHO_FLUSH_MS more.
 //
 // Three ways to interrupt:
 // 1. A touch (RobotBody::stopTouched, e.g. a head pat): stops the robot at once.
@@ -54,7 +75,9 @@ bool playReply(size_t bytes) {
   bool interrupted = false, touched = false;
   int chunkNo = 0;
   unsigned long lastShow = 0;
-  for (size_t done = 0; done < samples && !interrupted;) {
+  size_t done = 0;
+  while (true) {                 // once per stretch of speech: it goes on after an interruption that was only a noise
+  for (; done < samples && !interrupted;) {
     bool holding = holdLeft > 0;
     size_t n = holding ? 256 : min((size_t)256, samples - done);
     int peak = 0;
@@ -149,14 +172,29 @@ bool playReply(size_t bytes) {
   mouthOpen = 0;
   memset(frame, 0, sizeof(frame));                  // a little silence so the amp doesn't pop
   for (int i = 0; i < 8; i++) amp.write((uint8_t*)frame, sizeof(frame));
-  if (interrupted) {
-    Serial.println(touched ? "Touched - listening." : "Interrupted - listening.");
-    robotState = STATE_LISTEN;          // also stops the robot's movements
-    if (touched) micSkipTo(micNow());   // listen to what comes after the touch
-    else micSkipTo(runStart - 6);      // keep ~100 ms before your voice
-    dirN = 0;
-  } else {
+  if (!interrupted) {
     flushMic(ECHO_FLUSH_MS);
+    return false;
   }
-  return interrupted;
+  Serial.println(touched ? "Touched - listening." : "Interrupted - listening.");
+  robotState = STATE_LISTEN;          // also stops the robot's movements
+  dirN = 0;
+  if (touched) {                      // listen to what comes after the touch
+    micSkipTo(micNow());
+    return true;
+  }
+  // Was it really a voice? If it was only a noise (a servo settling, the room's echo), go on speaking
+  // where the robot stopped, instead of dropping the rest of the answer.
+  if (voiceFollows(runStart)) {
+    micSkipTo(runStart - 6);          // keep ~100 ms before your voice, for listenForSpeech
+    return true;
+  }
+  Serial.println("Only a noise - going on.");
+  robotState = STATE_SPEAK;
+  interrupted = false;
+  run = miss = pauseVoice = holdLeft = 0;
+  holdArmed = false;                  // not again in this pause
+  for (int i = 0; i < HIST; i++) outHist[i] = 0;
+  seen = micNow();
+  }
 }
