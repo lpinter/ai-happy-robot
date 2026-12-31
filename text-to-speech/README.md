@@ -72,6 +72,17 @@ Expected: your PC plays Happy's voice. The server window shows `say    : Hello, 
 
 ## Step 4: Pick a voice and speed
 
+Listen to the voices first. In the repo folder (the server isn't needed; **Ctrl+C** stops):
+```powershell
+make test-voice                                  # all English voices, one after another
+make test-voice VOICE="af_bella bm_george"       # only these (VOICE=bm: all British men)
+make test-voice VOICE=am_puck TEXT="Good morning!" SPEED=1.1
+make test-voice furby                            # the voice in Furby's robot.json
+```
+A voice you haven't used yet is downloaded once, so that needs internet.
+
+To use a voice, set `voice` and `speed` in the robot's `robot.json`, or change the default:
+
 Stop the server (**Ctrl+C**) and start it again with a different voice:
 ```powershell
 cd D:\_Laci\_Current\Projects\Git\AI\ai-happy-robot\speech-to-text\brain

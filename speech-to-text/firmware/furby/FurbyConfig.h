@@ -31,7 +31,9 @@ const bool USE_CAMERA = false;       // true = a camera is on the board's ribbon
 // counts steps (about 416 per turn, but it can't see the direction), a switch closes once per turn.
 const bool USE_MOTOR = false;        // true once the motor AND both of its sensors are wired and measured
 
-// How the motor is driven:
+// How the motor is driven (wiring: Furby-robot/README.md):
+// TB6612 = a TB6612FNG driver on the motor's own plug: AIN1, AIN2, and PWMA on PIN_MOTOR_EN; STBY -> 3V3.
+//   The gear sensor and the home switch are then wired straight to the ESP32 (internal pull-ups).
 // ORIGINAL_BOARD = Furby's own main board, with its processor board taken off (it would drive the same lines).
 //   Its two motor inputs are contact 4 (forward) and 3 (reverse). Contacts 5 (gear LED) and 6 (/POWER DOWN)
 //   must be HIGH: PIN_MOTOR_EN switches them. The two motor inputs are NEVER high together (that could
@@ -39,11 +41,10 @@ const bool USE_MOTOR = false;        // true once the motor AND both of its sens
 //   The board runs at ~5.3 V, the ESP32's pins take at most 3.3 V: a voltage divider on every signal
 //   that goes above that. Check that 3.3 V is enough for its inputs, and that contact 5 draws only a
 //   few mA; else put a level shifter / transistor in between.
-// TB6612 = a TB6612FNG driver instead of the main board: AIN1, AIN2, and PWMA on PIN_MOTOR_EN; STBY -> 3V3.
 enum MotorDriver { ORIGINAL_BOARD, TB6612 };
-const MotorDriver MOTOR_DRIVER = ORIGINAL_BOARD;
-const int PIN_MOTOR_FWD  = 14;
-const int PIN_MOTOR_BACK = 21;
+const MotorDriver MOTOR_DRIVER = TB6612;
+const int PIN_MOTOR_FWD  = 14;       // TB6612: AIN1
+const int PIN_MOTOR_BACK = 21;       // TB6612: AIN2
 const int PIN_MOTOR_EN   = 47;       // ORIGINAL_BOARD: contacts 5 + 6. TB6612: PWMA
 const int PIN_GEAR       = 2;        // the gear's light sensor (contact 22)
 const int PIN_CAM_HOME   = 3;        // the once-per-turn switch, LOW = home (contact 23)
