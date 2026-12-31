@@ -1,4 +1,4 @@
-# Furby the AI powered bird
+# Furby overhaul with ESP32
 
 A classic 1998 Furby that listens, thinks and talks like Happy: an ESP32-S3 inside sends what it
 hears to the PC (Whisper → Gemma → Kokoro) and speaks the answer, while the Furby's own motor moves
@@ -114,7 +114,8 @@ connecting anything:
 |------|-------|------------------------|----------|-------|
 | 2-pin | | MOTOR | Motor | A few ohms to ~20 Ω between the two pins |
 | 4-pin | Yellow (+), green (−) | Q5 | Gear sensor: light sensor (phototransistor) | See step 3 |
-| 4-pin | Two white | S4 | Home switch | Switches between open and closed once per camshaft turn |
+| 4-pin | Two white | S4 | Mouth switch | Closes when tongue is pressed |
+| Rear, soldered | Yellow, green | S5 | Home switch | Switches between open and closed once per camshaft turn |
 
 The gear sensor's **infrared LED** isn't on these plugs as far as I can tell from the photos. It may
 be among the wires soldered straight to Furby's board. A diode test reads about 1.0–1.3 V in one
